@@ -2,6 +2,7 @@
 
 | event | status | kind | sessions | note |
 |---|---|---|---|---|
+| dc-35 | failed | - | 0 |  | no presentations dir for DEF CON 35 |
 | dc-34 | ok | records | 144 |  |
 | dc-33 | ok | records | 191 |  |
 | dc-32 | ok | records | 154 |  |

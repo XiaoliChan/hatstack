@@ -64,7 +64,7 @@
 | eh2014 | ok | records | 28 |  |
 | eh21 | ok | records | 36 |  |
 | eh22 | ok | records | 27 |  |
-| eh23 | ok | records | 41 |  |
+| eh23 | ok | records | 42 |  |
 | fiffkon14 | ok | records | 14 |  |
 | fiffkon15 | ok | records | 3 |  |
 | fiffkon16 | ok | records | 19 |  |
@@ -75,6 +75,7 @@
 | fiffkon21 | ok | records | 14 |  |
 | fiffkon22 | ok | records | 15 |  |
 | fiffkon23 | ok | records | 11 |  |
+| fiffkon24 | ok | records | 8 |  |
 | fiffkon26 | ok | records | 15 |  |
 | froscon2007 | ok | records | 41 |  |
 | froscon2008 | ok | records | 45 |  |
@@ -93,7 +94,7 @@
 | froscon2021 | ok | records | 46 |  |
 | froscon2022 | ok | records | 65 |  |
 | froscon2023 | ok | records | 72 |  |
-| froscon2024 | ok | records | 65 |  |
+| froscon2024 | ok | records | 64 |  |
 | froscon2025 | ok | records | 82 |  |
 | froscon2026 | ok | records | 75 |  |
 | gpn10 | ok | records | 20 |  |
