@@ -1,48 +1,54 @@
 """Virus Bulletin conference adapter — virusbulletin.com keeps one archive
-page per edition (vb91…vb2026, conference since 1991) behind Cloudflare.
+page per edition (vb2002…present) behind Cloudflare.
 Each /conference/vb<YYYY>/programme/ page lists talks as
-abstracts/<slug> links with speaker (+affiliation) as trailing text —
-the same walk-between-anchors shape as the Black Hat us-13 day pages."""
+abstracts/<slug> links with speaker (+affiliation) as trailing text."""
 from __future__ import annotations
 
-import json
 import re
 import time
+from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urljoin
 
 from bs4 import BeautifulSoup
 
+from crawler.confs import save_capture_if_better
+from crawler.net import slugify
+
 ID = "vb"
 NAME = "Virus Bulletin"
+SHORT_NAME = "VB"
 URL = "https://www.virusbulletin.com/conference/"
 DESCRIPTION = "Virus Bulletin Conference, since 1991 — the anti-malware industry's longest-running technical conference."
+NEEDS_BROWSER = True
 BASE = "https://www.virusbulletin.com/conference"
 FIRST_YEAR = 2002  # 1991-2001 exist only as PDF conference reports, no programme pages
-LAST_YEAR = 2026  # vb2027 is future
 # virtual COVID editions have no programme archive on the site
 UNAVAILABLE = {2020, 2021}
-
-
-def _slug(text: str) -> str:
-    return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")[:60] or "untitled"
-
 
 _NOISE_LABELS = {
     "keynote address", "opening address", "closing address", "panel",
     "break", "lunch", "coffee", "registration", "welcome", "q&a",
-    "vb quiz", "party", "reception",
+    "vb quiz", "party", "reception", "speaker tba", "invited panel",
 }
+_PREFIX_NOISE_RE = re.compile(
+    r"^\s*\*?(?:partner|remote|last-minute|sponsor(?:ed)?|invited|reserve)?\s*"
+    r"(?:presentation|workshop|paper|talk|panel)\s*:\s*",
+    re.I,
+)
 
 
-def _speaker_from_block(a, title: str) -> dict | None:
-    """Speaker text trails the title inside the anchor's enclosing block
-    (li/p/div). Strip schedule noise (times, weekdays, room labels), lift a
-    parenthesised affiliation into company, and take the first name-like
-    chunk."""
+def _speakers_from_block(a, title: str) -> list[dict]:
+    """Extract speaker(s) trailing the title inside the anchor's enclosing block.
+    Normalize whitespace before slicing after the title so multi-line titles
+    never leak into speaker names, and drop leading presentation-type badges."""
     block = a.find_parent(["li", "p", "div", "td", "h3", "h4"])
     if block is None:
-        return None
-    tail = block.get_text(" ", strip=True).replace(title, " ", 1)
+        return []
+    full = re.sub(r"\s+", " ", block.get_text(" ", strip=True))
+    idx = full.find(title)
+    tail = full[idx + len(title):] if idx != -1 else full
+    tail = _PREFIX_NOISE_RE.sub("", tail)
     tail = re.sub(r"\d{1,2}[:.]\d{2}", " ", tail)
     tail = re.sub(
         r"\b\d{1,2}(st|nd|rd|th)?\s+"
@@ -51,19 +57,26 @@ def _speaker_from_block(a, title: str) -> dict | None:
     tail = re.sub(r"\b(mon|tues|wednes|thurs|fri|satur|sun)day\b", " ", tail, flags=re.I)
     tail = re.sub(r"\b(red|green|blue|purple|small|main)\s+room\b", " ", tail, flags=re.I)
     tail = re.sub(r"\bstream\b", " ", tail, flags=re.I)
-    company = None
-    m = re.search(r"\(([^)]{2,40})\)", tail)
-    if m:
-        company = m.group(1)
-        tail = (tail[: m.start()] + tail[m.end():]).strip(" ,")
-    for chunk in re.split(r"[;\u2022\u00b7]|,|\s{2,}", tail):
-        chunk = re.sub(r"\s+", " ", chunk).strip(" .–-|")
-        if not (2 < len(chunk) < 45) or re.search(r"\d", chunk):
-            continue
-        if chunk.lower() in _NOISE_LABELS or len(chunk.split()) > 5:
-            continue
-        return {"name": chunk, "company": company, "role": None}
-    return None
+
+    out: list[dict] = []
+    seen: set[str] = set()
+    # Split on ';' / bullets / ' & ' / ' and ' while keeping '(Company)' paired with each speaker
+    for part in re.split(r"[;\u2022\u00b7]|\s+&\s+|\s+and\s+", tail, flags=re.I):
+        company = None
+        m = re.search(r"\(([^)]{2,60})\)", part)
+        if m:
+            company = m.group(1).strip()
+            part = (part[: m.start()] + part[m.end():]).strip(" ,")
+        for chunk in re.split(r",|\s{2,}", part):
+            chunk = _PREFIX_NOISE_RE.sub("", re.sub(r"\s+", " ", chunk)).strip(" .–-|:*")
+            if not (2 < len(chunk) < 45) or re.search(r"\d", chunk):
+                continue
+            low = chunk.lower()
+            if low in _NOISE_LABELS or len(chunk.split()) > 5 or low in seen:
+                continue
+            seen.add(low)
+            out.append({"name": chunk, "company": company, "role": None})
+    return out[:6]
 
 
 def parse_programme(year: int, html: str) -> list[dict]:
@@ -71,6 +84,7 @@ def parse_programme(year: int, html: str) -> list[dict]:
     inside the same block element."""
     if "/abstracts/" not in html:
         return []
+    page_url = f"{BASE}/vb{year}/programme/"
     soup = BeautifulSoup(html, "html.parser")
     anchors = [
         a for a in soup.select('a[href*="/abstracts/"]')
@@ -80,30 +94,29 @@ def parse_programme(year: int, html: str) -> list[dict]:
     seen: set[str] = set()
     for a in anchors:
         title = re.sub(r"\s+", " ", a.get_text(" ", strip=True))
-        key = _slug(title)
+        key = slugify(title)
         if not key or key in seen:
             continue
         seen.add(key)
-        sp = _speaker_from_block(a, title)
+        href = (a.get("href") or "").strip()
         records.append(
             {
                 "id": f"vb{year % 100:02d}-{key}",
                 "event": {"region": "eu", "year": year, "label": f"VB{year}"},
                 "title": title,
-                "speakers": [sp] if sp else [],
+                "speakers": _speakers_from_block(a, title),
                 "abstract": "",
                 "track": None,
                 "files": {"slides": None, "whitepaper": None, "tool": None},
                 "video_url": None,
-                "source_url": f"{BASE}/vb{year % 100 if year < 2000 else year}/programme/",
+                "source_url": urljoin(page_url, href) if href else page_url,
             }
         )
     return records
 
 
 def collect(ctx: dict) -> dict[str, dict]:
-    from crawler.capture import _new_page, clear_challenge
-    from crawler.dataset import atomic_write_json
+    from crawler.capture import clear_challenge, new_page
 
     cache_dir = Path(ctx["cache_dir"])
     cache_dir.mkdir(parents=True, exist_ok=True)
@@ -111,13 +124,16 @@ def collect(ctx: dict) -> dict[str, dict]:
     if ctx["use_cache"]:
         return captures
 
+    last_year = datetime.now(timezone.utc).year
     wanted = set(ctx["events"]) if ctx["events"] else None
     todo = [
-        y for y in range(FIRST_YEAR, LAST_YEAR + 1)
+        y for y in range(FIRST_YEAR, last_year + 1)
         if y not in UNAVAILABLE
-        and (wanted is None or f"vb-{y}" in wanted)
+        and (wanted is None or f"vb-{y}" in wanted or str(y) in wanted)
         and not (captures.get(f"vb-{y}", {}).get("status") == "ok" and not ctx["refresh"])
     ]
+    if ctx["limit"]:
+        todo = todo[: ctx["limit"]]
     print(f"[vb] to crawl: {len(todo)} editions")
 
     if not todo:
@@ -126,39 +142,39 @@ def collect(ctx: dict) -> dict[str, dict]:
     from playwright.sync_api import sync_playwright
 
     with sync_playwright() as pw:
-        browser, _ctx, page = _new_page(pw)
-        try:
-            for i, year in enumerate(todo):
-                key = f"vb-{year}"
-                # 1991-1999 editions use two-digit paths (vb95), 2000+ four
-                tag = year % 100 if year < 2000 else year
-                url = f"{BASE}/vb{tag}/programme/"
-                trace: list[str] = []
-                try:
-                    page.goto(url, timeout=45000, wait_until="domcontentloaded")
-                    ok = clear_challenge(page, url, log=lambda s: trace.append(s))
-                    title = page.title()
-                    trace.append(f"title='{title}'")
-                    html = page.content() if ok else ""
-                    recs = parse_programme(year, html) if html else []
-                    trace.append(f"programme {len(html)}B -> {len(recs)} talks")
-                    cap = {
-                        "status": "ok" if recs else "failed",
-                        "kind": "records",
-                        "records": recs,
-                        "meta": {"source": url, "url": url, "kind": "records",
-                                 "title": title, "trace": trace},
-                    }
-                except Exception as e:
-                    trace.append(f"exception: {e!r}")
-                    cap = {"status": "failed", "kind": "records", "records": [],
-                           "meta": {"source": url, "url": url, "trace": trace}}
-                atomic_write_json(cache_dir / f"{key}.json", cap)
-                captures[key] = cap
-                print(f"    [{i + 1}/{len(todo)}] {key}: "
-                      f"{'ok' if cap['status'] == 'ok' else 'FAILED'} ({len(cap['records'])} talks)")
-                if i + 1 < len(todo):
-                    time.sleep(20 + (year % 10))  # stay under Cloudflare's radar
-        finally:
-            browser.close()
+        for i, year in enumerate(todo):
+            key = f"vb-{year}"
+            url = f"{BASE}/vb{year}/programme/"
+            trace: list[str] = []
+            browser = None
+            try:
+                browser, _ctx, page = new_page(pw)
+                ok = clear_challenge(page, url, log=lambda s: trace.append(s))
+                title = page.title()
+                trace.append(f"title='{title}'")
+                html = page.content() if ok else ""
+                recs = parse_programme(year, html) if html else []
+                trace.append(f"programme {len(html)}B -> {len(recs)} talks")
+                cap = {
+                    "status": "ok" if recs else "failed",
+                    "kind": "records",
+                    "records": recs,
+                    "meta": {"source": url, "url": url, "kind": "records",
+                             "title": title, "trace": trace},
+                }
+            except Exception as e:
+                trace.append(f"exception: {e!r}")
+                cap = {"status": "failed", "kind": "records", "records": [],
+                       "meta": {"source": url, "url": url, "trace": trace}}
+            finally:
+                if browser:
+                    try:
+                        browser.close()
+                    except Exception:
+                        pass
+            saved = save_capture_if_better(cache_dir, captures, key, cap)
+            print(f"    [{i + 1}/{len(todo)}] {key}: "
+                  f"{'ok' if saved['status'] == 'ok' else 'FAILED'} ({len(saved.get('records', []))} talks)")
+            if i + 1 < len(todo):
+                time.sleep(20 + (year % 10))  # stay under Cloudflare's radar
     return captures

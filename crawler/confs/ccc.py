@@ -2,21 +2,21 @@
 
 media.ccc.de hosts 467 conferences; we curate the security/hacker-relevant
 series: Congress (NNc3), CCC Camp, GPN, Easterhegg, MRMCD, Datenspuren,
-FiffKon, DIVOC. Events carry title/abstract/persons + a player link; slides
-rarely exist as separate files there, so files stay empty and video_url
+FiffKon, DIVOC, FrOSCon. Events carry title/abstract/persons + a player link;
+slides rarely exist as separate files there, so files stay empty and video_url
 points to the media.ccc.de player.
 """
 from __future__ import annotations
 
-import json
 import re
 import time
-from pathlib import Path
 from urllib.parse import quote
 
 import requests
 
-from crawler.dataset import atomic_write_json
+from crawler.confs import run_editions
+from crawler.net import UA, slugify
+from crawler.parse import strip_html
 
 ID = "ccc"
 NAME = "CCC"
@@ -30,7 +30,7 @@ _SERIES_RES = [
         r"^\d{1,2}c3$",          # 16C3 … 39C3
         r"^(cc)?camp\d*$",       # camp2019 / cccamp23
         r"^gpn\d+$",             # GPN
-        r"^eh\d+$",               # Easterhegg
+        r"^eh\d+$",              # Easterhegg
         r"^mrmcd[\da-z]+$",      # MRMCD
         r"^(ds\d{4}|datenspuren)$",
         r"^fiffkon\d+$",
@@ -46,9 +46,7 @@ def _s() -> requests.Session:
     global _session
     if _session is None:
         _session = requests.Session()
-        _session.headers.update(
-            {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) Chrome/130.0.0.0 Safari/537.36"}
-        )
+        _session.headers.update({"User-Agent": UA})
     return _session
 
 
@@ -57,7 +55,7 @@ def _api_get(path: str, log=None) -> dict | None:
         try:
             r = _s().get(f"{API}{path}", timeout=60)
             time.sleep(1.0)
-            if r.status_code in (429, 503):
+            if r.status_code in (429, 502, 503, 504):
                 time.sleep(8 * (attempt + 1))
                 continue
             if r.status_code != 200:
@@ -72,18 +70,6 @@ def _api_get(path: str, log=None) -> dict | None:
     return None
 
 
-def _slug(text: str) -> str:
-    return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")[:60] or "untitled"
-
-
-def _strip_html(text) -> str:
-    if not text:
-        return ""
-    from bs4 import BeautifulSoup
-
-    return BeautifulSoup(str(text), "lxml").get_text(" ", strip=True)
-
-
 def curated_conferences(log=None) -> list[dict]:
     data = _api_get("/conferences", log=log) or {}
     out = []
@@ -95,27 +81,39 @@ def curated_conferences(log=None) -> list[dict]:
     return out
 
 
-def collect_conference(conf: dict, log=None) -> dict:
-    acronym = conf["acronym"]
-    data = _api_get(f"/conferences/{quote(acronym)}", log=log)
-    if not data or not data.get("events"):
-        return {"status": "failed",
-                "meta": {"trace": [f"no events for {acronym}"]}}
-    say = log or (lambda s: None)
-    years = [e["date"][:4] for e in data["events"] if e.get("date")]
-    year = int(max(set(years), key=years.count)) if years else 0
+def _infer_year(acronym: str, events: list[dict]) -> int:
+    years = [
+        int(e["date"][:4])
+        for e in events
+        if isinstance(e.get("date"), str) and len(e["date"]) >= 4 and e["date"][:4].isdigit()
+    ]
+    if years:
+        return max(set(years), key=years.count)
+    m = re.search(r"((?:19|20)\d{2})", acronym)
+    return int(m.group(1)) if m else 0
+
+
+def parse_conference_events(acronym: str, events: list[dict]) -> list[dict]:
+    year = _infer_year(acronym, events)
     label = acronym.upper()
     records = []
-    for e in data["events"]:
-        title = _strip_html(e.get("title"))
+    seen_ids: set[str] = set()
+    for i, e in enumerate(events):
+        title = strip_html(e.get("title"))
         if not title:
             continue
-        subtitle = _strip_html(e.get("subtitle"))
+        subtitle = strip_html(e.get("subtitle"))
         if subtitle:
             title = f"{title} - {subtitle}"
+        rid = f"ccc-{slugify(acronym)}-{slugify(title)}"
+        if rid in seen_ids:
+            # Disambiguate recurring titles (e.g. multiple Lightning Talks) via API slug/guid
+            extra = e.get("slug") or e.get("guid") or str(i)
+            rid = f"{rid}-{slugify(str(extra), max_len=16)}"
+        seen_ids.add(rid)
         records.append(
             {
-                "id": f"ccc-{_slug(acronym)}-{_slug(title)}",
+                "id": rid,
                 "event": {"region": "eu", "year": year, "label": label},
                 "title": title,
                 "speakers": [
@@ -123,13 +121,25 @@ def collect_conference(conf: dict, log=None) -> dict:
                     for p in (e.get("persons") or [])
                     if isinstance(p, str) and p.strip()
                 ][:6],
-                "abstract": _strip_html(e.get("description"))[:4000],
+                "abstract": strip_html(e.get("description"))[:4000],
                 "track": None,
                 "files": {"slides": None, "whitepaper": None, "tool": None},
                 "video_url": e.get("frontend_link"),
                 "source_url": e.get("frontend_link"),
             }
         )
+    return records
+
+
+def collect_conference(conf: dict, log=None) -> dict:
+    acronym = conf["acronym"]
+    data = _api_get(f"/conferences/{quote(acronym)}", log=log)
+    if not data or not data.get("events"):
+        return {"status": "failed",
+                "meta": {"trace": [f"no events for {acronym}"]}}
+    say = log or (lambda s: None)
+    records = parse_conference_events(acronym, data["events"])
+    year = records[0]["event"]["year"] if records else 0
     say(f"{acronym}: {len(records)} events ({year})")
     return {
         "status": "ok",
@@ -141,51 +151,13 @@ def collect_conference(conf: dict, log=None) -> dict:
 
 
 def collect(ctx: dict) -> dict[str, dict]:
-    cache_dir = Path(ctx["cache_dir"])
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    captures: dict[str, dict] = dict(ctx["cache_read"])
-    if not captures:
-        for f in sorted(cache_dir.glob("*.json")):
-            try:
-                captures[f.stem] = json.loads(f.read_text(encoding="utf-8"))
-            except Exception:
-                continue
+    if ctx["use_cache"]:
+        return dict(ctx["cache_read"])
 
     def say(line: str):
         print(f"    {line}")
 
-    if ctx["use_cache"]:
-        return captures
-
     confs = curated_conferences(log=say)
     say(f"{len(confs)} curated conferences")
-
-    wanted = set(ctx["events"]) if ctx["events"] else None
-    todo = []
-    for c in confs:
-        key = c["acronym"].lower()
-        if wanted and key not in wanted and c["acronym"] not in wanted:
-            continue
-        if key in captures and captures[key].get("status") == "ok" and not ctx["refresh"]:
-            continue
-        todo.append((key, c))
-    if ctx["limit"]:
-        todo = todo[: ctx["limit"]]
-    say(f"to crawl: {len(todo)} conference(s)")
-
-    for i, (key, c) in enumerate(todo):
-        print(f"[{i + 1}/{len(todo)}] ccc/{key}")
-        try:
-            cap = collect_conference(c, log=say)
-        except Exception as e:
-            import traceback
-            traceback.print_exc()
-            print(f"    ERROR: {e!r} — continuing")
-            cap = {"status": "failed", "meta": {"trace": [f"exception: {e!r}"]}}
-        atomic_write_json(cache_dir / f"{key}.json", cap)
-        captures[key] = cap
-        if cap.get("status") == "ok":
-            print(f"    ok: {len(cap['records'])} events")
-        else:
-            print("    FAILED")
-    return captures
+    items = [(c["acronym"].lower(), c, {c["acronym"]}) for c in confs]
+    return run_editions(ctx, ID, items, lambda c, log: collect_conference(c, log=log), ok_label="events")

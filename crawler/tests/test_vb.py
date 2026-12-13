@@ -24,3 +24,17 @@ def test_vb_programme_extract():
 
 def test_vb_wrong_page_guard():
     assert parse_programme(2019, "<html>no abstracts</html>") == []
+
+
+def test_vb_multiline_title_and_presentation_prefix():
+    html = """<html><body><ul>
+    <li>REMOTE PRESENTATION:
+      <a href="/conference/vb2024/abstracts/multiline-talk/">Multi
+      line   title here</a>
+      Alice Smith (Acme Corp) &amp; Bob Jones (Beta Labs)
+    </li>
+    </ul></body></html>"""
+    recs = parse_programme(2024, html)
+    assert len(recs) == 1
+    assert [s["name"] for s in recs[0]["speakers"]] == ["Alice Smith", "Bob Jones"]
+    assert recs[0]["source_url"] == "https://www.virusbulletin.com/conference/vb2024/abstracts/multiline-talk/"

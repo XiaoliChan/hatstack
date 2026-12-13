@@ -6,7 +6,8 @@ Mainline regions only (us/eu/asia), all years. Recent years are JSON-era
 from __future__ import annotations
 
 import re
-from urllib.parse import urljoin
+from datetime import datetime, timezone
+from urllib.parse import urljoin, urlparse
 
 from bs4 import BeautifulSoup
 
@@ -26,21 +27,17 @@ def normalize_region(tok: str) -> str | None:
     return None
 
 
-def _yy(y2: int, now: int = 26) -> int:
-    return 2000 + y2 if y2 <= now else 1900 + y2
-
-
 _PATTERNS = [
     # /archive/<region>/<year>/briefings/schedule/  (JSON era)
-    (re.compile(r"/archive/(usa|europe|asia)/(\d{4})/briefings/schedule/?"), "json"),
+    (re.compile(r"/archive/(usa|europe|asia)/(\d{4})/briefings/schedule/?", re.I), "json"),
     # /<rgn>-<yy>/briefings/schedule/  (JSON era microsites: us-18, us-26, ...)
-    (re.compile(r"(?:^|blackhat\.com)/(us|eu|asia)-(\d{2})/briefings/schedule/?"), "json"),
+    (re.compile(r"/(us|eu|asia)-(\d{2})/briefings/schedule/?", re.I), "json"),
     # /<rgn>-<yy>/briefings.html or archives.html  (legacy)
-    (re.compile(r"(?:^|blackhat\.com)/(us|eu|asia)-(\d{2})/(?:briefings|archives)\.html"), "legacy"),
+    (re.compile(r"/(us|eu|asia)-(\d{2})/(?:briefings|archives)\.html$", re.I), "legacy"),
     # pre-2013: /bh-usa-97/ /bh-us-10/ /bh-eu-08/ /bh-asia-04/ /bh-japan-06/ etc.
-    (re.compile(r"/bh-(usa|us|eu|europa|europe|asia|japan)-(\d{2,4})/?"), "legacy"),
+    (re.compile(r"/bh-(usa|us|eu|europa|europe|asia|japan)-(\d{2,4})(?:/|$)", re.I), "legacy"),
     # /archive/europe/<year>/ static pages
-    (re.compile(r"/archive/europe/(\d{4})/"), "legacy"),
+    (re.compile(r"/archive/europe/(\d{4})(?:/|$)", re.I), "legacy"),
 ]
 
 
@@ -49,7 +46,8 @@ def _year_from_token(tok: str) -> int | None:
     if not tok.isdigit():
         return None
     n = int(tok)
-    if n <= 26:
+    max_yy = (datetime.now(timezone.utc).year % 100) + 1
+    if n <= max_yy:
         return 2000 + n
     if 97 <= n <= 99:
         return 1900 + n
@@ -59,24 +57,27 @@ def _year_from_token(tok: str) -> int | None:
 
 
 def parse_inventory(html: str) -> dict[str, dict]:
-    """archives.html -> {event_key: {'region','year','urls':[...], 'kind_by_url':{url:kind}}}."""
+    """archives.html -> {event_key: {'region','year','urls':[...], 'kinds':{url:kind}}}."""
     soup = BeautifulSoup(html, "lxml")
     events: dict[str, dict] = {}
     for a in soup.find_all("a", href=True):
-        href = a["href"]
+        url = urljoin(ARCHIVES_BASE, a["href"]).split("#")[0]
+        parsed = urlparse(url)
+        if not parsed.netloc.lower().endswith("blackhat.com"):
+            continue
+        path = parsed.path
         for rx, kind in _PATTERNS:
-            m = rx.search(href)
+            m = rx.search(path)
             if not m:
                 continue
-            if len(m.groups()) == 2 and m.group(2).isdigit() and len(m.group(2)) == 4:
+            if len(m.groups()) == 2 and len(m.group(2)) == 4 and m.group(2).isdigit():
                 region, year = normalize_region(m.group(1)), int(m.group(2))
-            elif len(m.groups()) == 2 and "/" not in m.group(1):
+            elif len(m.groups()) == 2:
                 region, year = normalize_region(m.group(1)), _year_from_token(m.group(2))
             else:  # /archive/europe/<year>/ pattern has region embedded
                 region, year = "eu", int(m.group(1))
             if not region or not year or year < 1997:
                 continue
-            url = urljoin(ARCHIVES_BASE, href).split("#")[0]
             key = f"{region}-{year}"
             ev = events.setdefault(
                 key, {"region": region, "year": year, "urls": [], "kinds": {}}
@@ -100,11 +101,10 @@ def url_candidates(region: str, year: int) -> list[str]:
     arch = f"https://www.blackhat.com/archive/{long_r}/{year}/briefings/schedule/index.html"
     if year >= 2018:
         return [micro, arch]
-    legacy = [
+    return [
         f"https://www.blackhat.com/{region}-{yy}/briefings.html",
         f"https://www.blackhat.com/{region}-{yy}/archives.html",
     ]
-    return legacy
 
 
 def _sort_urls(ev: dict):
@@ -120,10 +120,12 @@ def _sort_urls(ev: dict):
 
 
 def merge_candidates(inventory: dict[str, dict]) -> dict[str, dict]:
-    """Ensure every inventory event also carries the generative candidate URLs
+    """Ensure every >=2013 inventory event also carries the generative candidate URLs
     (microsite paths) — archives.html only links the /archive/ canonical path,
     which is exactly the path Cloudflare hard-blocks for navigation."""
-    for key, ev in inventory.items():
+    for ev in inventory.values():
+        if ev["year"] < 2013:
+            continue
         for u in url_candidates(ev["region"], ev["year"]):
             if u not in ev["urls"]:
                 ev["urls"].append(u)
@@ -134,19 +136,14 @@ def merge_candidates(inventory: dict[str, dict]) -> dict[str, dict]:
 
 def old_schedule_urls(region: str, year: int) -> list[str] | None:
     """2003-2009 era: per-event microsites under /html/bh-<region>-<yy>/
-    with a schedule table linking speakers.html# anchors. File naming
-    drifted (bh-usa-06-schedule.html vs bh-us-06-…; asia-04 used bh-jp-04-…
-    inside the bh-asia-04/ folder), so emit both long and short variants.
-    Asia has no archived schedule pages after 2005."""
+    with a schedule table linking speakers.html# anchors."""
     if region == "asia" and year in (2006, 2007):
-        # Japan-era microsites; EN schedule preferred over the JP mirror
         yy = str(year)[2:]
         return [
             f"https://www.blackhat.com/html/bh-japan-{yy}/bh-jp-{yy}-en-schedule.html",
             f"https://www.blackhat.com/html/bh-japan-{yy}/bh-jp-{yy}-schedule.html",
         ]
-    long_r = {"us": "usa", "eu": "europe", "asia": "asia"}[region]
-    # asia 2008+ (and everything else outside 03-09) has no IA snapshots
+    long_r = LONG_REGION[region]
     if year < 2003 or year > 2009 or (region == "asia" and year > 2005):
         return None
     yy = str(year)[2:]
@@ -162,10 +159,9 @@ def old_schedule_urls(region: str, year: int) -> list[str] | None:
 def fallback_events() -> dict[str, dict]:
     """Generative mainline map when archives.html is unreachable."""
     events: dict[str, dict] = {}
-    for year in range(2013, 2027):
+    end_year = datetime.now(timezone.utc).year + 1
+    for year in range(2013, end_year):
         for region in ("us", "eu", "asia"):
-            if region == "asia" and year == 2026:
-                continue  # asia-26 not yet listed; will come from inventory
             if region == "asia" and year == 2013:
                 continue  # official archives list no asia-2013 (first ran 2014)
             urls = url_candidates(region, year)
@@ -175,7 +171,6 @@ def fallback_events() -> dict[str, dict]:
                 "urls": urls,
                 "kinds": {u: ("json" if u.endswith("schedule/index.html") else "legacy") for u in urls},
             }
-    # pre-2013 curated mainline (paths as linked from archives.html)
     pre2013 = [
         ("us", 1997, "https://www.blackhat.com/bh-usa-97/"),
         ("us", 1998, "https://www.blackhat.com/bh-usa-98/"),
@@ -189,9 +184,9 @@ def fallback_events() -> dict[str, dict]:
     for year in range(2000, 2013):
         pre2013.append(("eu", year, f"https://www.blackhat.com/archive/europe/{year}/"))
     for year in range(2000, 2005):
-        pre2013.append(("asia", year, f"https://www.blackhat.com/bh-asia-{year:02d}/"))
+        pre2013.append(("asia", year, f"https://www.blackhat.com/bh-asia-{year % 100:02d}/"))
     for year in range(2005, 2009):
-        pre2013.append(("asia", year, f"https://www.blackhat.com/bh-japan-{year:02d}/"))
+        pre2013.append(("asia", year, f"https://www.blackhat.com/bh-japan-{year % 100:02d}/"))
     for region, year, url in pre2013:
         key = f"{region}-{year}"
         if key in events:

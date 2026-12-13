@@ -1,35 +1,21 @@
 """Black Hat adapter — the original hatstack crawler (wayback <=2025 + live >=2026)."""
 from __future__ import annotations
 
-import json
+import traceback
+from datetime import datetime, timezone
 from pathlib import Path
 
 from crawler import dataset as ds_mod
 from crawler import events as ev_mod
+from crawler.confs import save_capture_if_better
 from crawler.wayback import wayback_event, wayback_inventory
 
 ID = "blackhat"
 NAME = "Black Hat"
 DESCRIPTION = "Information security conference series with US, Europe and Asia editions, running since 1997."
 URL = "https://www.blackhat.com/"
+NEEDS_BROWSER = True
 WAYBACK_MAX_YEAR = 2025  # <=2025: wayback only (no Cloudflare); >=2026: live
-
-
-def _load_cache(cache_dir: Path) -> dict[str, dict]:
-    caps: dict[str, dict] = {}
-    if not cache_dir.exists():
-        return caps
-    for f in sorted(cache_dir.glob("*.json")):
-        try:
-            caps[f.stem] = json.loads(f.read_text(encoding="utf-8"))
-        except Exception:
-            continue
-    return caps
-
-
-def _save_cache(cache_dir: Path, key: str, capture: dict):
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    ds_mod.atomic_write_json(cache_dir / f"{key}.json", capture)
 
 
 def _prepare_inventory(inventory: dict[str, dict]) -> dict[str, dict]:
@@ -60,23 +46,18 @@ def collect(ctx: dict) -> dict[str, dict]:
         return captures
 
     inventory = {}
-    if not ctx["use_cache"]:
-        html = wayback_inventory()
-        if html:
-            inventory = ev_mod.parse_inventory(html)
-            print(f"inventory: {len(inventory)} events from archives.html (wayback)")
-        else:
-            print("wayback inventory unavailable -> generative fallback map")
+    html = wayback_inventory()
+    if html:
+        inventory = ev_mod.parse_inventory(html)
+        print(f"inventory: {len(inventory)} events from archives.html (wayback)")
+    else:
+        print("wayback inventory unavailable -> generative fallback map")
     inventory = _prepare_inventory(inventory)
-    # 2003-2009 schedule-table microsites: the inventory (archived
-    # archives.html) links the /archive/ canonical paths that have no IA
-    # snapshots — inject the real archived schedule.html URLs so wayback
-    # can find them regardless of what the inventory says
-    from crawler.events import old_schedule_urls
 
+    # 2003-2009 schedule-table microsites: inject archived schedule.html URLs
     for reg in ("us", "eu", "asia"):
         for yr in range(2003, 2010):
-            urls = old_schedule_urls(reg, yr)
+            urls = ev_mod.old_schedule_urls(reg, yr)
             if not urls:
                 continue
             key = f"{reg}-{yr}"
@@ -87,9 +68,8 @@ def collect(ctx: dict) -> dict[str, dict]:
                 if u not in entry["urls"]:
                     entry["urls"].insert(0, u)
                     entry["kinds"][u] = "legacy"
-    # us-2013: the IA-served archives.html snapshot drifted and stopped
-    # listing it (Nov 9) — guarantee the key exists so the day-page harvest
-    # in the live section gets a chance to run
+
+    # us-2013: guarantee key exists so the day-page harvest can run
     inventory.setdefault("us-2013", {
         "region": "us", "year": 2013,
         "urls": [
@@ -101,9 +81,10 @@ def collect(ctx: dict) -> dict[str, dict]:
             "https://www.blackhat.com/us-13/archives.html": "legacy",
         },
     })
-    # the archived archives.html predates the current year — always ensure the
-    # latest editions exist as crawl targets (this is why 2026 vanished in v2)
-    for year in (2025, 2026):
+
+    # Ensure recent/current-year editions exist even if archived archives.html predates them
+    cur_year = datetime.now(timezone.utc).year
+    for year in range(2025, cur_year + 1):
         for region in ("us", "eu", "asia"):
             key = f"{region}-{year}"
             if key not in inventory:
@@ -119,12 +100,14 @@ def collect(ctx: dict) -> dict[str, dict]:
             for u in urls:
                 if u not in inventory[key]["urls"]:
                     inventory[key]["urls"].insert(0, u)
-                    inventory[key]["kinds"][u] = "json"  # schedule pages are XHR+render captures
+                    inventory[key]["kinds"][u] = "json"
 
     wanted = set(ctx["events"]) if ctx["events"] else None
     todo = []
     for key in sorted(inventory, key=lambda k: (-int(k.split("-")[1]), k)):
-        if wanted and key not in wanted:
+        reg, yr_s = key.split("-")
+        short_key = f"{reg}-{yr_s[2:]}"
+        if wanted and key not in wanted and short_key not in wanted:
             continue
         if key in captures and captures[key].get("status") == "ok" and not ctx["refresh"]:
             continue
@@ -136,92 +119,94 @@ def collect(ctx: dict) -> dict[str, dict]:
     print(f"[blackhat] to crawl: {len(todo)} (wayback {len(wb_todo)}, live {len(live_todo)}, "
           f"cached ok {sum(1 for c in captures.values() if c.get('status') == 'ok')})")
 
+    wb_missing: list[tuple[str, dict]] = []
     for i, (key, event) in enumerate(wb_todo):
         print(f"[{i + 1}/{len(wb_todo)}] blackhat/{key} (wayback)")
         try:
             cap = wayback_event(event)
-            _save_cache(cache_dir, key, cap)
-            captures[key] = cap
             if cap.get("status") == "ok":
+                save_capture_if_better(cache_dir, captures, key, cap)
                 print(f"    ok: {cap['kind']} ({len(ds_mod.build_records(key, cap))} records, "
                       f"{cap.get('meta', {}).get('title')})")
             else:
+                # Defer writing failed cache until after live fallback so a
+                # wayback miss during --refresh never clobbers an ok cache.
+                wb_missing.append((key, event))
                 print("    no wayback capture -> live fallback")
         except Exception as e:
-            import traceback
-
             traceback.print_exc()
             print(f"    ERROR on {key}: {e!r} — continuing")
-            captures[key] = {"status": "failed",
-                             "meta": {"trace": [f"exception: {e!r}"]}}
+            wb_missing.append((key, event))
 
-    # wayback-missing events fall back to the live fresh-browser channel
-    # (monthly cadence keeps this far below Cloudflare's trouble threshold)
-    wb_missing = [k for k, e in wb_todo if captures.get(k, {}).get("status") != "ok"]
-
-    live_todo = live_todo + [(k, e) for k, e in wb_todo if k in set(wb_missing)]
+    live_todo = live_todo + wb_missing
 
     if live_todo:
         from playwright.sync_api import sync_playwright
 
         from crawler.capture import crawl_event, pace
+        from crawler.parse import parse_us13_schedule
 
         with sync_playwright() as pw:
-            # us-2013: agenda lives on per-day schedule pages whose links
-            # point to speaker pages, not PDFs — generic legacy acceptance
-            # rejects them, so harvest both days and store pre-parsed records
-            from crawler.parse import parse_us13_schedule
-
             _US13_DAYS = [
                 "https://www.blackhat.com/us-13/schedule/briefings-31.html",
                 "https://www.blackhat.com/us-13/schedule/briefings-01.html",
             ]
             if "us-2013" in {k for k, _ in live_todo}:
-                recs13, trace13 = [], []
-                for du in _US13_DAYS:
-                    cap = crawl_event(
-                        pw,
-                        {"region": "us", "year": 2013, "urls": [du], "kinds": {du: "legacy"}},
-                        attempts=3,
-                    )
-                    trace13 += cap.get("meta", {}).get("trace", [])
-                    if cap.get("status") == "ok" and cap.get("html"):
-                        recs13 += parse_us13_schedule(
-                            {"region": "us", "year": 2013, "source_url": du}, cap["html"]
+                try:
+                    recs13, trace13 = [], []
+                    for du in _US13_DAYS:
+                        cap = crawl_event(
+                            pw,
+                            {"region": "us", "year": 2013, "urls": [du], "kinds": {du: "legacy"}},
+                            attempts=3,
                         )
-                if recs13:
-                    seen_ids = set()
-                    uniq13 = [r for r in recs13 if not (r["id"] in seen_ids or seen_ids.add(r["id"]))]
-                    cap13 = {
-                        "status": "ok", "kind": "records", "region": "us", "year": 2013,
-                        "records": uniq13,
-                        "meta": {"source": "live", "url": _US13_DAYS[0], "kind": "records",
-                                 "title": "us-13 schedule days", "trace": trace13},
-                    }
-                    _save_cache(cache_dir, "us-2013", cap13)
-                    captures["us-2013"] = cap13
-                    print(f"    ok: us-2013 records ({len(uniq13)})")
-                else:
-                    print("    us-2013: no records from day pages")
+                        trace13 += cap.get("meta", {}).get("trace", [])
+                        if cap.get("status") == "ok" and cap.get("html"):
+                            recs13 += parse_us13_schedule(
+                                {"region": "us", "year": 2013, "source_url": du}, cap["html"]
+                            )
+                    if recs13:
+                        seen_ids: set[str] = set()
+                        uniq13 = [r for r in recs13 if not (r["id"] in seen_ids or seen_ids.add(r["id"]))]
+                        cap13 = {
+                            "status": "ok", "kind": "records", "region": "us", "year": 2013,
+                            "records": uniq13,
+                            "meta": {"source": "live", "url": _US13_DAYS[0], "kind": "records",
+                                     "title": "us-13 schedule days", "trace": trace13},
+                        }
+                        save_capture_if_better(cache_dir, captures, "us-2013", cap13)
+                        print(f"    ok: us-2013 records ({len(uniq13)})")
+                    else:
+                        save_capture_if_better(
+                            cache_dir, captures, "us-2013",
+                            {"status": "failed", "region": "us", "year": 2013,
+                             "meta": {"source": "live", "trace": trace13}},
+                        )
+                        print("    us-2013: no records from day pages")
+                except Exception as e:
+                    traceback.print_exc()
+                    print(f"    ERROR on us-2013: {e!r} — continuing")
+                live_todo = [(k, e) for k, e in live_todo if k != "us-2013"]
+                if live_todo:
+                    pace()
+
             for i, (key, event) in enumerate(live_todo):
-                if key == "us-2013":
-                    continue  # harvested above from per-day schedule pages
                 print(f"[{i + 1}/{len(live_todo)}] blackhat/{key} (live) -> {event['urls'][0]}")
                 try:
                     cap = crawl_event(pw, event, attempts=6 if key in _EXTRA_2026 else 3)
-                    _save_cache(cache_dir, key, cap)
-                    captures[key] = cap
-                    if cap.get("status") == "ok":
-                        print(f"    ok: {cap['kind']} ({len(ds_mod.build_records(key, cap))} records)")
+                    saved = save_capture_if_better(cache_dir, captures, key, cap)
+                    if saved.get("status") == "ok":
+                        print(f"    ok: {saved['kind']} ({len(ds_mod.build_records(key, saved))} records)")
                     else:
                         print("    FAILED")
                 except Exception as e:
-                    import traceback
-
                     traceback.print_exc()
                     print(f"    ERROR on {key}: {e!r} — continuing")
-                    captures[key] = {"status": "failed",
-                                     "meta": {"trace": [f"exception: {e!r}"]}}
+                    save_capture_if_better(
+                        cache_dir, captures, key,
+                        {"status": "failed", "region": event["region"], "year": event["year"],
+                         "meta": {"trace": [f"exception: {e!r}"]}},
+                    )
                 if i < len(live_todo) - 1:
                     pace()
     return captures

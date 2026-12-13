@@ -2,121 +2,172 @@
 from __future__ import annotations
 
 import json
+import os
+import re
+import tempfile
 from datetime import datetime, timezone
+from importlib import import_module
 from pathlib import Path
 
-from .parse import parse_event_json, parse_legacy_html
+from .parse import (
+    _norm_file_url,
+    parse_event_json,
+    parse_legacy_html,
+    parse_old_schedule,
+    parse_rendered_schedule,
+)
 
 REGION_ORDER = {"us": 0, "eu": 1, "asia": 2}
+_BH_TITLE_YEAR_RE = re.compile(r"Black\s+Hat\s+(?:USA|Europe|Asia)\s+(20\d{2})", re.I)
 
 
 def atomic_write_json(path: Path, data) -> None:
-    """Write JSON via tmp+rename so a killed run never leaves a truncated
-    cache file that silently vanishes from --use-cache rebuilds."""
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-    tmp.replace(path)
+    """Write JSON via unique temp file + atomic replace so a killed or
+    concurrent run never leaves a truncated cache file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False)
+        tmp.replace(path)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _parse_event_key(event_key: str, capture: dict) -> tuple[str, int] | None:
+    region = capture.get("region")
+    year = capture.get("year")
+    if isinstance(region, str) and region and isinstance(year, int):
+        return region, year
+    parts = event_key.split("-")
+    if len(parts) >= 2 and parts[1].isdigit():
+        return parts[0], int(parts[1])
+    return None
 
 
 def build_records(event_key: str, capture: dict, conference: str = "blackhat") -> list[dict]:
-    if capture.get("status") != "ok":
+    if not isinstance(capture, dict) or capture.get("status") != "ok":
         return []
-    if capture.get("kind") == "records":  # adapter pre-parsed (e.g. defcon)
-        for r in capture["records"]:
-            r["conference"] = conference
-        return capture["records"]
-    region, year = event_key.split("-")[0], int(event_key.split("-")[1])
-    event = {"region": region, "year": year, "source_url": capture.get("meta", {}).get("url")}
-    if capture.get("kind") == "rendered":  # live page rendered without XHR
-        from .parse import parse_rendered_schedule
-
-        records = parse_rendered_schedule(event, capture.get("html", ""))
-        for r in records:
-            r["conference"] = conference
-        return records
-    if capture.get("kind") == "json":
-        records = parse_event_json(event, capture["data"])
+    kind = capture.get("kind")
+    if kind == "records":  # adapter pre-parsed (e.g. defcon)
+        records = capture.get("records") or []
     else:
-        from .parse import parse_old_schedule
+        parsed_key = _parse_event_key(event_key, capture)
+        if not parsed_key:
+            return []
+        region, year = parsed_key
+        event = {"region": region, "year": year, "source_url": capture.get("meta", {}).get("url")}
+        if kind == "rendered":  # live page rendered without XHR
+            title = str(capture.get("meta", {}).get("title") or "")
+            title_years = {int(y) for y in _BH_TITLE_YEAR_RE.findall(title)}
+            if title_years and year not in title_years:
+                return []
+            records = parse_rendered_schedule(event, capture.get("html", ""))
+        elif kind == "json":
+            data = capture.get("data")
+            records = parse_event_json(event, data) if isinstance(data, dict) else []
+        else:
+            html = capture.get("html", "")
+            records = parse_legacy_html(event, html)
+            # 2003-2009 schedule tables: single dispatch point for both
+            # wayback and live legacy HTML captures
+            if year <= 2009:
+                old = parse_old_schedule(event, html)
+                if len(old) >= 3 and len(old) > len(records):
+                    records = old
+    return [{**r, "conference": conference} for r in records if isinstance(r, dict)]
 
-        html = capture.get("html", "")
-        records = parse_legacy_html(event, html)
-        # 2003-2009 schedule tables: the old-era parser only ran in the
-        # wayback acceptance chain — live/429-detour captures of the same
-        # pages stored as plain legacy html were parsed by the wrong parser
-        if year <= 2009:
-            old = parse_old_schedule(event, html)
-            if len(old) > len(records):
-                records = old
-    for r in records:
-        r["conference"] = conference
-    return records
 
-
-def build_dataset(per_conf: dict[str, dict[str, dict]], prior_sessions: list[dict] | None = None) -> dict:
+def build_dataset(
+    per_conf: dict[str, dict[str, dict]],
+    prior_sessions: list[dict] | None = None,
+    capture_counts: dict[tuple[str, str], int] | None = None,
+) -> dict:
     records: list[dict] = []
-    captured: set[tuple[str, str, int]] = set()
+    # Include event label so multi-conference adapters sharing (conf, region, year)
+    # — e.g. CCC's 38C3, GPN22, FROSCON2024 all in ("ccc", "eu", 2024) — never
+    # wipe sibling events on a partial crawl.
+    captured: set[tuple[str, str | None, int | None, str | None]] = set()
     for conf_id, captures in per_conf.items():
         for key in sorted(captures):
             recs = build_records(key, captures[key], conference=conf_id)
+            if capture_counts is not None:
+                capture_counts[(conf_id, key)] = len(recs)
             records.extend(recs)
             if captures[key].get("status") == "ok":
                 for r in recs:
-                    captured.add((conf_id, r["event"]["region"], r["event"]["year"]))
+                    ev = r.get("event", {})
+                    captured.add((conf_id, ev.get("region"), ev.get("year"), ev.get("label")))
     # merge: keep prior sessions for events this run did not capture ok, so a
     # partial run (or an adapter that ran but captured nothing) never wipes
     # the committed dataset
     for s in prior_sessions or []:
-        conf = s.setdefault("conference", "blackhat")
+        conf = s.get("conference") or "blackhat"
         ev = s.get("event", {})
-        if (conf, ev.get("region"), ev.get("year")) not in captured:
-            records.append(s)
-    seen: set[str] = set()
+        if (conf, ev.get("region"), ev.get("year"), ev.get("label")) not in captured:
+            rec = s if s.get("conference") else {**s, "conference": conf}
+            files = rec.get("files")
+            if isinstance(files, dict) and any(
+                isinstance(u, str) and (not u.startswith(("http://", "https://")) or " " in u)
+                for u in files.values() if u
+            ):
+                base = rec.get("source_url")
+                rec = {
+                    **rec,
+                    "files": {k: _norm_file_url(v, base) for k, v in files.items()},
+                }
+            records.append(rec)
+    seen: set[tuple[str, str]] = set()
     unique = []
     for r in records:
-        if r["id"] in seen:
+        dedup_key = (r["conference"], r["id"])
+        if dedup_key in seen:
             continue
-        seen.add(r["id"])
+        seen.add(dedup_key)
         unique.append(r)
-    unique.sort(key=lambda r: (-r["event"]["year"] if r["event"]["year"] > 0 else 1,
-                               REGION_ORDER.get(r["event"]["region"], 9), r["title"].lower()))
+    unique.sort(key=lambda r: (
+        -(r.get("event", {}).get("year") or 0) if (r.get("event", {}).get("year") or 0) > 0 else 1,
+        REGION_ORDER.get(r.get("event", {}).get("region") or "", 9),
+        (r.get("title") or "").lower(),
+    ))
     conference_ids = sorted(
         {r["conference"] for r in unique}
         | {c for c, caps in per_conf.items() if any(v.get("status") == "ok" for v in caps.values())}
     )
-    # manifest (id/name/url/description) comes from the adapters themselves —
-    # the site reads it from the dataset instead of hardcoding anything
-    from importlib import import_module
-
+    # manifest metadata comes from the adapters themselves — zero frontend hardcoding
     conferences = []
     for cid in conference_ids:
         try:
             mod = import_module(f"crawler.confs.{cid}")
+            name = getattr(mod, "NAME", cid)
             conferences.append({
                 "id": cid,
-                "name": getattr(mod, "NAME", cid),
+                "name": name,
+                "short_name": getattr(mod, "SHORT_NAME", name.replace(" ", "")),
                 "url": getattr(mod, "URL", None),
                 "description": getattr(mod, "DESCRIPTION", None),
             })
         except Exception:
-            conferences.append({"id": cid, "name": cid, "url": None, "description": None})
+            conferences.append({
+                "id": cid, "name": cid, "short_name": cid, "url": None, "description": None,
+            })
 
-    # editions index mirroring the site sidebar: conference -> edition -> ids
-    # (sessions stay flat for search; this is the normalized view)
+    # editions index mirroring the site sidebar (counts only — sessions stay flat)
     editions: dict[str, dict] = {}
+    regions_per_conf: dict[str, set[str]] = {}
     for r in unique:
         conf = r["conference"]
-        region, year = r["event"]["region"], r["event"]["year"]
+        region = r["event"]["region"]
+        year = r["event"]["year"]
+        regions_per_conf.setdefault(conf, set()).add(region)
         key = f"{conf}|{region}|{year}"
         e = editions.setdefault(key, {
             "key": key, "conference": conf, "region": region, "year": year,
-            "label": "", "count": 0, "session_ids": [],
+            "label": "", "count": 0,
         })
         e["count"] += 1
-        e["session_ids"].append(r["id"])
-    regions_per_conf: dict[str, set] = {}
-    for r in unique:
-        regions_per_conf.setdefault(r["conference"], set()).add(r["event"]["region"])
     for e in editions.values():
         multi = len(regions_per_conf[e["conference"]]) > 1
         tag = e["region"].upper() if multi else None
@@ -137,16 +188,41 @@ def build_dataset(per_conf: dict[str, dict[str, dict]], prior_sessions: list[dic
     }
 
 
-def build_report(per_conf: dict[str, dict[str, dict]], dataset: dict) -> tuple[str, dict]:
+def _format_note(cap: dict) -> str:
+    trace = cap.get("meta", {}).get("trace") or []
+    parts: list[str] = []
+    if cap.get("kind") == "json" and cap.get("rendered_li") is not None:
+        parts.append(f"li={cap['rendered_li']}")
+    if trace:
+        parts.append(str(trace[-1]))
+    raw = " ; ".join(parts).replace("|", "/")
+    return " ".join(raw.splitlines()).strip()
+
+
+def build_report(
+    per_conf: dict[str, dict[str, dict]],
+    dataset: dict,
+    capture_counts: dict[tuple[str, str], int] | None = None,
+) -> tuple[str, dict]:
+    """Return lightweight per-conference overview markdown + structured per-event report."""
+    sessions = dataset["sessions"]
+    ds_counts: dict[str, int] = {}
+    for s in sessions:
+        cid = s.get("conference", "blackhat")
+        ds_counts[cid] = ds_counts.get(cid, 0) + 1
+
     lines = [
         "# Crawl completeness report",
         "",
         f"- dataset version: {dataset['version']}",
-        f"- total sessions: {len(dataset['sessions'])}",
-        f"- sessions with slides: {sum(1 for s in dataset['sessions'] if s['files']['slides'])}",
-        f"- sessions with whitepaper: {sum(1 for s in dataset['sessions'] if s['files']['whitepaper'])}",
-        f"- sessions with tool: {sum(1 for s in dataset['sessions'] if s['files']['tool'])}",
-        f"- sessions with abstract: {sum(1 for s in dataset['sessions'] if s['abstract'])}",
+        f"- total sessions: {len(sessions)}",
+        f"- sessions with slides: {sum(1 for s in sessions if s.get('files', {}).get('slides'))}",
+        f"- sessions with whitepaper: {sum(1 for s in sessions if s.get('files', {}).get('whitepaper'))}",
+        f"- sessions with tool: {sum(1 for s in sessions if s.get('files', {}).get('tool'))}",
+        f"- sessions with abstract: {sum(1 for s in sessions if s.get('abstract'))}",
+        "",
+        "| conference | dataset sessions | ok captures | failed | detail |",
+        "|---|---:|---:|---:|---|",
     ]
 
     def _year_sort_key(key: str) -> tuple[int, str]:
@@ -156,20 +232,32 @@ def build_report(per_conf: dict[str, dict[str, dict]], dataset: dict) -> tuple[s
 
     conferences_report = []
     failed = []
-    for conf_id, captures in per_conf.items():
+    all_conf_ids = list(dict.fromkeys(
+        list(per_conf.keys()) + [c["id"] for c in dataset.get("conferences", [])]
+    ))
+    for conf_id in all_conf_ids:
+        captures = per_conf.get(conf_id)
+        if captures is None:
+            lines.append(
+                f"| {conf_id} | {ds_counts.get(conf_id, 0)} | - | - | [{conf_id}.md]({conf_id}.md) |"
+            )
+            continue
         events = []
-        md_rows = []
+        ok_n = fail_n = 0
         for key in sorted(captures, key=_year_sort_key):
             cap = captures[key]
             meta = cap.get("meta", {})
-            trace = meta.get("trace") or []
-            base_note = f"li={cap.get('rendered_li')}" if cap.get("kind") == "json" else ""
-            note = (base_note + " | " + trace[-1]) if trace else base_note
-            # count this capture's own records — the capture key ("dc-33",
-            # "38c3") doesn't match the dataset's region-year row keys, so
-            # tallying from dataset sessions always showed 0
-            n = len(build_records(key, cap, conference=conf_id))
+            note = _format_note(cap)
+            if capture_counts is not None and (conf_id, key) in capture_counts:
+                n = capture_counts[(conf_id, key)]
+            else:
+                n = len(build_records(key, cap, conference=conf_id))
             status = cap.get("status", "?")
+            if status == "ok":
+                ok_n += 1
+            elif status != "skipped":
+                fail_n += 1
+                failed.append(f"{conf_id}/{key}")
             events.append({
                 "key": key,
                 "status": status,
@@ -179,49 +267,36 @@ def build_report(per_conf: dict[str, dict[str, dict]], dataset: dict) -> tuple[s
                 "title": meta.get("title"),
                 "note": note or None,
             })
-            if status != "ok":
-                failed.append(f"{conf_id}/{key}")
-            md_rows.append(f"| {key} | {status} | {cap.get('kind','-')} | {n} | {note} |")
-        lines.append("")
-        lines.append(f"## {conf_id}")
-        lines.append("")
-        lines.append("| event | status | kind | sessions | note |")
-        lines.append("|---|---|---|---|---|")
-        lines.extend(md_rows)
+        lines.append(
+            f"| {conf_id} | {ds_counts.get(conf_id, 0)} | {ok_n} | {fail_n} | [{conf_id}.md]({conf_id}.md) |"
+        )
         conferences_report.append({"id": conf_id, "events": events})
     lines.append("")
     lines.append(f"failed events: {', '.join(failed) if failed else 'none'}")
     return "\n".join(lines) + "\n", {
         "version": dataset["version"],
-        "total": len(dataset["sessions"]),
+        "total": len(sessions),
         "conferences": conferences_report,
         "failed": failed,
     }
 
 
-def write_outputs(dataset: dict, per_conf: dict[str, dict[str, dict]], out_dir: Path) -> dict[str, Path]:
+def write_outputs(
+    dataset: dict,
+    per_conf: dict[str, dict[str, dict]],
+    out_dir: Path,
+    capture_counts: dict[tuple[str, str], int] | None = None,
+) -> dict[str, Path]:
+    """Write dataset.json (single source of truth) + lightweight summary.md +
+    per-conference report/<conf>.md. Site payloads (manifest.json + slim
+    sessions-v*.json) are derived from dataset.json at site build time."""
     out_dir.mkdir(parents=True, exist_ok=True)
     ds_path = out_dir / "dataset.json"
-    ds_path.write_text(json.dumps(dataset, ensure_ascii=False), encoding="utf-8")
-    report_md, report_json = build_report(per_conf, dataset)
+    atomic_write_json(ds_path, dataset)
+    report_md, report_json = build_report(per_conf, dataset, capture_counts=capture_counts)
     report_dir = out_dir / "report"
     report_dir.mkdir(exist_ok=True)
-    # lightweight overview only — details live in per-conference report/*.md
     (report_dir / "summary.md").write_text(report_md, encoding="utf-8")
-
-    # per-conference split files (mirrors the UI structure: manifest entry +
-    # editions + that conference's sessions); site keeps the aggregate file
-    by_dir = out_dir / "by-conference"
-    by_dir.mkdir(exist_ok=True)
-    conf_meta = {c["id"]: c for c in dataset.get("conferences", [])}
-    for conf_id in conf_meta:
-        sessions = [s for s in dataset["sessions"] if s.get("conference", "blackhat") == conf_id]
-        atomic_write_json(by_dir / f"{conf_id}.json", {
-            "version": dataset["version"],
-            "conference": conf_meta[conf_id],
-            "editions": [e for e in dataset.get("editions", []) if e["conference"] == conf_id],
-            "sessions": sessions,
-        })
     for cr in report_json.get("conferences", []):
         rows = [
             f"| {e['key']} | {e['status']} | {e['kind'] or '-'} | {e['sessions']} | {e['note'] or ''} |"
@@ -233,43 +308,4 @@ def write_outputs(dataset: dict, per_conf: dict[str, dict[str, dict]], out_dir: 
             + "\n".join(rows) + "\n",
             encoding="utf-8",
         )
-    # site payload tier: tiny manifest (instant first paint) + versioned
-    # sessions file (content-addressed -> immutable browser caching).
-    # Nulls are stripped: 45k null fields were ~1MB of dead weight.
-    def _slim(s: dict) -> dict:
-        out = {}
-        for k, v in s.items():
-            if v is None or v == "" or v == []:
-                continue
-            if k == "files" and isinstance(v, dict):
-                files = {fk: fv for fk, fv in v.items() if fv}
-                if files:
-                    out["files"] = files
-                continue
-            if k == "speakers":
-                out["speakers"] = [{sk: sv for sk, sv in sp.items() if sv} for sp in v]
-                continue
-            out[k] = v
-        return out
-
-    manifest = {
-        "version": dataset["version"],
-        "total": len(dataset["sessions"]),
-        "conferences": dataset.get("conferences", []),
-        "editions": [
-            {k: e[k] for k in ("key", "conference", "region", "year", "label", "count")}
-            for e in dataset.get("editions", [])
-        ],
-    }
-    atomic_write_json(out_dir / "manifest.json", manifest)
-    slim_sessions = [_slim(s) for s in dataset["sessions"]]
-    vtag = dataset["version"].replace(":", "")
-    sessions_path = out_dir / f"sessions-v{vtag}.json"
-    atomic_write_json(sessions_path, slim_sessions)
-    # prune superseded snapshots — 22 files x 13MB accumulated to 303MB once
-    for old_f in out_dir.glob("sessions-v*.json"):
-        if old_f != sessions_path:
-            old_f.unlink(missing_ok=True)
-    return {"dataset": ds_path, "report_md": report_dir / "summary.md",
-            "manifest": out_dir / "manifest.json",
-            "sessions": out_dir / f"sessions-v{vtag}.json"}
+    return {"dataset": ds_path, "report_md": report_dir / "summary.md"}

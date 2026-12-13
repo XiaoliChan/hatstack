@@ -2,47 +2,53 @@
 per-year pages (kcon2021..2024.html) whose .title divs hold "议题 · 讲者"."""
 from __future__ import annotations
 
-import json
 import re
-import time
 from pathlib import Path
 
 from bs4 import BeautifulSoup
 
-from crawler.net import curl_get
+from crawler.confs import save_capture_if_better
+from crawler.net import curl_get_retry, slugify
 
 ID = "kcon"
 NAME = "KCon"
 URL = "https://kcon.knownsec.com/history.html"
 DESCRIPTION = "Knownsec's KCon hacker conference in China, since 2012."
 HISTORY = "https://kcon.knownsec.com/history.html"
-_TIME_RE = re.compile(r"^\d{1,2}:\d{2}")
-
-
-def _slug(text: str) -> str:
-    return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")[:60] or "untitled"
+_TIME_RE = re.compile(r"^(?:\d{1,2}:\d{2}|\d{1,2}/\d{1,2}\b)")
+_NOISE_SUBSTRS = (
+    "茶歇", "抽奖", "开幕", "颁奖", "午休", "致辞", "巡展",
+    "支持媒体", "技术社区支持", "扫一扫", "星链计划", "大会历经",
+)
 
 
 def parse_year_page(html: str, year: int) -> list[dict]:
     soup = BeautifulSoup(html, "lxml")
     records = []
+    seen_ids: set[str] = set()
     for el in soup.select(".title, .item .name, h3"):
         text = el.get_text(" ", strip=True)
         if not text or _TIME_RE.match(text) or len(text) < 6:
             continue
-        if any(k in text for k in ("茶歇", "抽奖", "开幕", "颁奖", "午休")):
+        if any(k in text for k in _NOISE_SUBSTRS):
             continue
+        title, speaker = text.strip(), ""
         if "·" in text:
-            title, _, speaker = text.rpartition("·")
-            title = title.strip()
-            speaker = speaker.strip()
-        else:
-            title, speaker = text.strip(), ""
-        if not title or _TIME_RE.match(title):
+            left, _, right = text.rpartition("·")
+            # Only treat trailing '·' segment as speaker names when it is short
+            # and free of sentence punctuation (avoids splitting prose titles).
+            right_clean = right.strip()
+            if left.strip() and 1 <= len(right_clean) <= 40 and not re.search(r"[。！？!?“”\"（）()]", right_clean):
+                title, speaker = left.strip(), right_clean
+        if not title or len(title) < 4 or _TIME_RE.match(title):
             continue
+        rid = f"kcon{str(year)[2:]}-{slugify(title, max_len=50)}"
+        if rid in seen_ids:
+            continue
+        seen_ids.add(rid)
         records.append(
             {
-                "id": f"kcon{str(year)[2:]}-{_slug(title)[:50]}",
+                "id": rid,
                 "event": {"region": "asia", "year": year, "label": f"KCon {str(year)[2:]}"},
                 "title": title,
                 "speakers": (
@@ -56,47 +62,33 @@ def parse_year_page(html: str, year: int) -> list[dict]:
                 "source_url": f"https://kcon.knownsec.com/kcon{year}.html",
             }
         )
-    seen = set()
-    out = []
-    for r in records:
-        if r["title"] in seen:
-            continue
-        seen.add(r["title"])
-        out.append(r)
-    return out
+    return records
 
 
 def collect(ctx: dict) -> dict[str, dict]:
-    from crawler.dataset import atomic_write_json
-
     cache_dir = Path(ctx["cache_dir"])
     cache_dir.mkdir(parents=True, exist_ok=True)
     captures: dict[str, dict] = dict(ctx["cache_read"])
-    if not captures:
-        for f in sorted(cache_dir.glob("*.json")):
-            try:
-                captures[f.stem] = json.loads(f.read_text(encoding="utf-8"))
-            except Exception:
-                continue
-    if ctx["use_cache"]:
-        return captures
-    if "all" in captures and captures["all"].get("status") == "ok" and not ctx["refresh"]:
+    if ctx["use_cache"] or ("all" in captures and captures["all"].get("status") == "ok"
+                            and not ctx["refresh"]):
         return captures
 
-    code, html = curl_get(HISTORY, timeout=30)
-    time.sleep(1.0)
+    code, html = curl_get_retry(HISTORY, timeout=30)
     if code != 200:
         cap = {"status": "failed", "meta": {"trace": [f"history.html HTTP {code}"]}}
-        atomic_write_json(cache_dir / "all.json", cap)
-        captures["all"] = cap
+        save_capture_if_better(cache_dir, captures, "all", cap)
         return captures
     years = sorted({int(y) for y in re.findall(r'href="kcon(\d{4})\.html"', html)}, reverse=True)
+    wanted = set(ctx["events"]) if ctx["events"] else None
+    if wanted:
+        years = [y for y in years if str(y) in wanted or f"kcon-{y}" in wanted]
+    if ctx["limit"]:
+        years = years[: ctx["limit"]]
     print(f"    history.html: editions {years}")
 
     all_records = []
     for year in years:
-        code, yhtml = curl_get(f"https://kcon.knownsec.com/kcon{year}.html", timeout=30)
-        time.sleep(1.0)
+        code, yhtml = curl_get_retry(f"https://kcon.knownsec.com/kcon{year}.html", timeout=30)
         if code != 200:
             print(f"    kcon{year}: HTTP {code}")
             continue
@@ -111,7 +103,6 @@ def collect(ctx: dict) -> dict[str, dict]:
         "meta": {"source": URL, "url": URL, "title": "KCon",
                  "trace": [f"{len(years)} editions, {len(all_records)} talks total"]},
     }
-    atomic_write_json(cache_dir / "all.json", cap)
-    captures["all"] = cap
-    print(f"    KCon total: {len(all_records)} talks")
+    saved = save_capture_if_better(cache_dir, captures, "all", cap)
+    print(f"    KCon total: {len(saved.get('records', []))} talks")
     return captures

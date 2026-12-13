@@ -11,12 +11,17 @@ import random
 import re
 import time
 
-UA = (
-    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
-)
-ARCHIVES_URL = "https://www.blackhat.com/html/archives.html"
-CHALLENGE_MARKERS = ("just a moment", "attention required")
+from .net import UA
+
+CHALLENGE_MARKERS = ("just a moment", "attention required", "access denied")
+_BH_YEAR_RE = re.compile(r"Black\s+Hat\s+(?:USA|Europe|Asia)\s+(20\d{2})", re.I)
+
+
+def _title_matches_year(title: str, expected_year: int) -> bool:
+    """Reject pages whose Black Hat title explicitly names a DIFFERENT year
+    (e.g. /eu-25/ redirecting to 'Black Hat Europe 2026 | Briefings Schedule')."""
+    years = {int(y) for y in _BH_YEAR_RE.findall(title or "")}
+    return not years or expected_year in years
 
 
 def _is_challenge(title: str) -> bool:
@@ -24,52 +29,65 @@ def _is_challenge(title: str) -> bool:
     return any(m in t for m in CHALLENGE_MARKERS)
 
 
-def clear_challenge(page, url: str, tries: int = 4, settle: int = 8, log=None) -> bool:
+def _safe_title(page) -> str:
+    try:
+        return page.title() or ""
+    except Exception:
+        return ""
+
+
+def clear_challenge(page, url: str, tries: int = 4, settle: int = 8, log=None, on_goto=None) -> bool:
     """goto + retry until the page is not a Cloudflare interstitial. Fast-fails on HTTP >= 400."""
     for i in range(tries):
+        if on_goto:
+            on_goto()
         try:
             resp = page.goto(url, timeout=60000, wait_until="domcontentloaded")
-        except Exception:
-            resp = None
-        status = resp.status if resp is not None else "?"
-        if resp is not None and resp.status >= 400 and resp.status not in (403, 429, 503):
+        except Exception as e:
+            if log:
+                log(f"try {i}: goto error {e!r}")
+            time.sleep(12)
+            continue
+        if resp is None:
+            if log:
+                log(f"try {i}: no response")
+            time.sleep(12)
+            continue
+        status = resp.status
+        if status >= 400 and status not in (403, 429, 503):
             if log:
                 log(f"try {i}: HTTP {status}, not retryable")
             return False  # 404 and friends: no point retrying
         time.sleep(settle)
-        title = page.title()
-        if not _is_challenge(title):
+        title = _safe_title(page)
+        if status < 400 and not _is_challenge(title):
             return True
+        if status in (403, 429, 503) and title and not _is_challenge(title):
+            # Cloudflare JS challenge often transitions 403 -> real page during settle;
+            # verify the body actually loaded rather than a plain 403 error page.
+            try:
+                if len(page.content()) > 10000:
+                    return True
+            except Exception:
+                pass
         if log:
             log(f"try {i}: HTTP {status}, challenge title={title!r}")
         time.sleep(12)
     return False
 
 
-def _new_page(pw):
+def new_page(pw):
     browser = pw.chromium.launch(args=["--no-sandbox"])
     ctx = browser.new_context(user_agent=UA)
     return browser, ctx, ctx.new_page()
 
 
-def fetch_inventory(pw) -> str | None:
-    """archives.html in its own fresh browser (first navigation passes)."""
-    browser, _ctx, page = _new_page(pw)
-    try:
-        if clear_challenge(page, ARCHIVES_URL):
-            return page.content()
-    finally:
-        browser.close()
-    return None
-
-
 def crawl_event(pw, event: dict, attempts: int = 3) -> dict:
     """Try each candidate URL in fresh browsers until valid data or failure.
 
-    Returns {'status': 'ok'|'failed', 'kind': 'json'|'legacy', ...raw payload}.
+    Returns {'status': 'ok'|'failed', 'kind': 'json'|'legacy'|'rendered', ...raw payload}.
     Verbose per-attempt output goes to stdout and into meta.trace for the report.
     """
-    key = f"{event.get('region')}-{event.get('year')}"
     trace: list[str] = []
 
     def say(line: str):
@@ -80,24 +98,44 @@ def crawl_event(pw, event: dict, attempts: int = 3) -> dict:
         browser = None
         say(f"attempt {attempt}: fresh browser")
         try:
-            browser, _ctx, page = _new_page(pw)
+            browser, _ctx, page = new_page(pw)
             for url in event["urls"]:
                 kind = event["kinds"].get(url, "legacy")
                 say(f"goto ({kind}) {url}")
-                ok = clear_challenge(page, url, log=say)
-                if not ok:
-                    say(f"challenge/clear failed, title={page.title()!r}")
-                    continue
-                say(f"cleared, title={page.title()!r}")
+                # Attach XHR listener BEFORE navigation and eagerly read 200
+                # bodies so responses arriving during clear_challenge aren't
+                # missed or evicted after navigation, and 403s never poison it.
+                captured: list[tuple[str, bytes]] = []
+                on_response = None
                 if kind == "json":
-                    result = _capture_json(page, url, event["year"], log=say)
-                else:
-                    result = _capture_legacy(page, url, log=say)
+                    def on_response(resp):
+                        try:
+                            if "sessions.json" in resp.url and resp.status == 200:
+                                captured.append((resp.url, resp.body()))
+                        except Exception:
+                            pass
+                    page.on("response", on_response)
+                try:
+                    ok = clear_challenge(page, url, log=say, on_goto=captured.clear)
+                    if not ok:
+                        say(f"challenge/clear failed, title={_safe_title(page)!r}")
+                        continue
+                    say(f"cleared, title={_safe_title(page)!r}")
+                    if kind == "json":
+                        result = _capture_json(page, url, event["region"], event["year"], captured, log=say)
+                    else:
+                        result = _capture_legacy(page, url, event["region"], event["year"], log=say)
+                finally:
+                    if on_response is not None:
+                        try:
+                            page.remove_listener("response", on_response)
+                        except Exception:
+                            pass
                 if result:
                     result.setdefault("meta", {})
                     result["meta"].update(
-                        {"attempt": attempt, "url": url, "kind": kind,
-                         "title": page.title(), "trace": trace}
+                        {"attempt": attempt, "url": url, "kind": result.get("kind", kind),
+                         "title": _safe_title(page), "trace": trace}
                     )
                     return result
         except Exception as e:
@@ -108,78 +146,67 @@ def crawl_event(pw, event: dict, attempts: int = 3) -> dict:
                     browser.close()
                 except Exception:
                     pass
-        time.sleep(20 * attempt)
+        if attempt < attempts:
+            time.sleep(20 * attempt)
     say("all attempts exhausted")
     return {"status": "failed", "region": event["region"], "year": event["year"],
             "meta": {"source": "live", "trace": trace}}
 
 
-def _capture_json(page, url: str, expected_year: int, log=None) -> dict | None:
-    captured: list = []
-
-    def on_response(resp):
+def _capture_json(
+    page,
+    url: str,
+    region: str | None,
+    expected_year: int,
+    captured: list[tuple[str, bytes]],
+    log=None,
+) -> dict | None:
+    if not captured:
+        time.sleep(12)  # give slow page JS extra time to fetch sessions.json
+    # direct navigation to a .json URL renders the raw JSON as body text
+    # (title empty) — that IS the data; parse it instead of waiting for XHR
+    if url.lower().endswith(".json"):
         try:
-            if "sessions.json" in resp.url:
-                captured.append(resp)
-        except Exception:
-            pass
-
-    page.on("response", on_response)
-    try:
-        time.sleep(12)  # page's own JS fetches sessions.json and renders
-        # direct navigation to a .json URL renders the raw JSON as body text
-        # (title empty) — that IS the data; parse it instead of waiting for XHR
-        if url.lower().endswith(".json"):
-            try:
-                body = page.evaluate("document.body ? document.body.innerText : ''")
-                data = json.loads(body) if body else None
-                if isinstance(data, dict) and data.get("sessions"):
-                    if log:
-                        log(f"direct JSON body: {len(data.get('sessions') or {})} sessions")
-                    return {"status": "ok", "kind": "json", "region": None,
-                            "year": expected_year, "data": data,
-                            "rendered_li": 0, "captured_url": url}
-            except Exception as e:
+            body = page.evaluate("document.body ? document.body.innerText : ''")
+            data = json.loads(body) if body else None
+            if isinstance(data, dict) and data.get("sessions"):
                 if log:
-                    log(f"direct JSON parse failed: {e!r}")
-        rendered = page.locator("ul#cal_content_Day li").count()
-        title = page.title()
-        if log:
-            log(f"rendered_li={rendered}, xhr_captured={len(captured)}, title={title!r}")
-        for resp in captured:
-            try:
-                if log:
-                    log(f"xhr {resp.status} {resp.url[-70:]}")
-                if resp.status != 200:
-                    continue
-                data = json.loads(resp.body())
-            except Exception:
-                continue
-            # year validation: guard against microsite redirects to the
-            # current-year event (e.g. /eu-24/ -> Europe 2026)
-            year_ok = f"/{expected_year}/" in resp.url or str(expected_year) in title
-            if not year_ok and log:
-                log(f"year validation failed (want {expected_year})")
-            if year_ok and data:
-                return {
-                    "status": "ok",
-                    "kind": "json",
-                    "region": None,
-                    "year": expected_year,
-                    "data": data,
-                    "rendered_li": rendered,
-                    "captured_url": resp.url,
-                }
-    finally:
+                    log(f"direct JSON body: {len(data.get('sessions') or {})} sessions")
+                return {"status": "ok", "kind": "json", "region": region,
+                        "year": expected_year, "data": data,
+                        "rendered_li": 0, "captured_url": url}
+        except Exception as e:
+            if log:
+                log(f"direct JSON parse failed: {e!r}")
+    rendered = page.locator("ul#cal_content_Day li").count()
+    title = _safe_title(page)
+    if log:
+        log(f"rendered_li={rendered}, xhr_captured={len(captured)}, title={title!r}")
+    for resp_url, resp_body in list(captured):
         try:
-            page.remove_listener("response", on_response)
+            if log:
+                log(f"xhr 200 {resp_url[-70:]}")
+            data = json.loads(resp_body)
         except Exception:
-            pass
+            continue
+        # year validation: guard against microsite redirects to the
+        # current-year event (e.g. /eu-24/ -> Europe 2026)
+        year_ok = f"/{expected_year}/" in resp_url or str(expected_year) in title
+        if not year_ok and log:
+            log(f"year validation failed (want {expected_year})")
+        if year_ok and data:
+            return {
+                "status": "ok",
+                "kind": "json",
+                "region": region,
+                "year": expected_year,
+                "data": data,
+                "rendered_li": rendered,
+                "captured_url": resp_url,
+            }
     # some years don't fetch sessions.json via XHR but the page still renders
     # the schedule from inline data — harvest the rendered DOM instead.
-    # us-26-style pages use different markup (rendered_li==0) but carry
-    # [itemprop=summary] rows — those count too.
-    # rows load async — poll up to ~45s before deciding there is nothing
+    itemprop_links = 0
     for _ in range(9):
         try:
             itemprop_links = page.locator("[itemprop=summary] a").count()
@@ -190,6 +217,12 @@ def _capture_json(page, url: str, expected_year: int, log=None) -> dict | None:
             break
         time.sleep(5)
     if rendered > 0 or itemprop_links >= 3:
+        # Guard against microsite redirects to the current year's schedule
+        # (this previously saved Black Hat Europe 2026 into eu-2025.json!)
+        if not _title_matches_year(title, expected_year):
+            if log:
+                log(f"rendered DOM year mismatch (want {expected_year}, title={title[-80:]!r})")
+            return None
         details_html = harvest_detail_modals(page, log=log)
         html = page.content()
         if details_html:
@@ -200,6 +233,7 @@ def _capture_json(page, url: str, expected_year: int, log=None) -> dict | None:
         return {
             "status": "ok",
             "kind": "rendered",
+            "region": region,
             "html": html,
             "rendered_li": rendered,
             "year": expected_year,
@@ -214,7 +248,7 @@ def harvest_detail_modals(page, log=None) -> str:
     try:
         links = page.eval_on_selector_all(
             "[itemprop=summary] a[href^='#'], ul#cal_content_Day a[href^='#']",
-            """els => els.map(e => {
+            r"""els => els.map(e => {
               const href = e.getAttribute('href') || '';
               const m = href.match(/(\d+)$/);
               return {did: e.getAttribute('data-id') || (m && m[1]), href: href.replace(/^#/, '')};
@@ -253,16 +287,29 @@ def harvest_detail_modals(page, log=None) -> str:
         for e in errs[:5]:
             log(f"  err: {e}")
     return "".join(out)
-def _capture_legacy(page, url: str, log=None) -> dict | None:
+
+
+def _capture_legacy(page, url: str, region: str | None, year: int, log=None) -> dict | None:
     html = page.content()
     n_pdfs = html.lower().count(".pdf")
     if log:
         log(f"legacy page {len(html)}B, pdf refs {n_pdfs}")
-    # 2003-2009 schedule tables carry no PDFs — accept the table signature;
-    # the build-time parser dispatch turns it into records
-    if ".pdf" not in html.lower() and "speakers.html#" not in html:
+    # Accept PDF pages, 2003-2009 schedule tables (speakers.html#), and
+    # us-2013 day pages (schedule-briefing-title).
+    if (
+        ".pdf" not in html.lower()
+        and "speakers.html#" not in html
+        and "schedule-briefing-title" not in html
+    ):
         return None
-    return {"status": "ok", "kind": "legacy", "html": html, "source_url": url}
+    return {
+        "status": "ok",
+        "kind": "legacy",
+        "region": region,
+        "year": year,
+        "html": html,
+        "source_url": url,
+    }
 
 
 def pace(min_s: float = 30, max_s: float = 45):

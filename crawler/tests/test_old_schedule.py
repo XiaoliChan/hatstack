@@ -45,6 +45,7 @@ PATTERN_B = """<html><body>
         (PATTERN_B, "eu", 2009, 2),
         ("<html><body>no anchors here</body></html>", "us", 2005, 0),
     ],
+    ids=["pattern_a", "pattern_b", "empty"],
 )
 def test_old_schedule_counts(html, region, year, want_talks):
     recs = parse_old_schedule({"region": region, "year": year, "source_url": "x"}, html)

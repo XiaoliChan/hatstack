@@ -3,55 +3,76 @@ markdown files. Archives live at archive/<year>/con.md with agenda tables:
 | time | **Speaker** | [Title](s/X.md) | [slides](/slides/*.pdf) |"""
 from __future__ import annotations
 
-import json
 import re
-import time
-from pathlib import Path
+from urllib.parse import quote
 
-from crawler.net import curl_get
+from crawler.confs import run_editions
+from crawler.net import curl_get_retry, slugify
 
 ID = "x33fcon"
 NAME = "x33fcon"
 URL = "https://x33fcon.com/"
 DESCRIPTION = "Polish conference where blue and red teams meet, since 2017."
-YEARS = [2025, 2024, 2023, 2022, 2021, 2020, 2019, 2018, 2017]
+YEARS = [2026, 2025, 2024, 2023, 2022, 2021, 2020, 2019, 2018, 2017]
 
-_ROW_SKIP = re.compile(r"coffee|lunch|break|opening|closing|registration|party|ctf", re.I)
-
-
-def _slug(text: str) -> str:
-    return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")[:60] or "untitled"
+_ROW_SKIP = re.compile(r"\b(?:coffee|lunch|break|opening|closing|registration|party|ctf)\b", re.I)
 
 
 def parse_agenda_md(md: str, year: int) -> list[dict]:
     records = []
+    seen_ids: set[str] = set()
     for line in md.splitlines():
-        if not line.strip().startswith("|"):
+        stripped = line.strip()
+        if not stripped.startswith("|"):
             continue
-        speaker_m = re.search(r"\*\*([^*]+)\*\*", line)
-        title_m = re.search(r"\[([^\]!][^\]]*)\]\((?!/img)[^)]+\)", line)
-        slides_m = re.search(r"\((/slides/[^)]+\.pdf)\)", line)
-        if not (speaker_m and title_m):
+        cells = [c.strip() for c in stripped.strip("|").split("|")]
+        if len(cells) < 3:
+            continue
+        # Separate speaker cell vs title cell so a single bold venue link
+        # (**[Pomeranian Science...](http://...)**) never matches both.
+        speaker_raw = ""
+        title_cell = ""
+        for cell in cells:
+            if not speaker_raw:
+                sm = re.search(r"\*\*([^*]+)\*\*", cell)
+                if sm and "](" not in sm.group(1):
+                    speaker_raw = sm.group(1)
+                    continue
+            if not title_cell and re.search(r"\[([^\]!][^\]]*)\]\((?!/img)[^)]+\)", cell):
+                title_cell = cell
+        if not (speaker_raw and title_cell):
+            continue
+        title_m = re.search(r"\[([^\]!][^\]]*)\]\((?!/img)[^)]+\)", title_cell)
+        if not title_m:
             continue
         title = title_m.group(1).strip().strip("*").strip()
-        title = re.sub(r"^Keynote:\s*", "", title)
-        if not title or _ROW_SKIP.fullmatch(title.replace(" ", "")):
+        title = re.sub(r"^Keynote:\s*", "", title, flags=re.I)
+        if not title or _ROW_SKIP.search(title):
             continue
+        slides_m = re.search(r"\((/slides/[^)]+\.pdf)\)", line, re.I)
+        slides_url = None
+        if slides_m:
+            clean_path = re.sub(r"/{2,}", "/", slides_m.group(1).strip())
+            slides_url = "https://x33fcon.com" + quote(clean_path, safe="/%")
         speakers = [
             {"name": s.strip(), "company": None, "role": None}
-            for s in re.split(r"\s+and\s+|,", speaker_m.group(1))
+            for s in re.split(r"\s+and\s+|,|&", speaker_raw, flags=re.I)
             if 2 <= len(s.strip()) < 40
         ]
+        rid = f"x33f{str(year)[2:]}-{slugify(title)}"
+        if rid in seen_ids:
+            continue
+        seen_ids.add(rid)
         records.append(
             {
-                "id": f"x33f{str(year)[2:]}-{_slug(title)}",
+                "id": rid,
                 "event": {"region": "eu", "year": year, "label": f"x33fcon {str(year)[2:]}"},
                 "title": title,
                 "speakers": speakers[:4],
                 "abstract": "",
                 "track": None,
                 "files": {
-                    "slides": ("https://x33fcon.com" + slides_m.group(1)) if slides_m else None,
+                    "slides": slides_url,
                     "whitepaper": None,
                     "tool": None,
                 },
@@ -59,23 +80,15 @@ def parse_agenda_md(md: str, year: int) -> list[dict]:
                 "source_url": f"https://x33fcon.com/#!archive/{year}/con.md",
             }
         )
-    seen = set()
-    out = []
-    for r in records:
-        if r["title"].lower() in seen:
-            continue
-        seen.add(r["title"].lower())
-        out.append(r)
-    return out
+    return records
 
 
 def collect_year(year: int, log=None) -> dict:
     say = log or (lambda s: None)
-    code, md = curl_get(f"https://x33fcon.com/archive/{year}/con.md", timeout=30)
-    time.sleep(1.0)
+    code, md = curl_get_retry(f"https://x33fcon.com/archive/{year}/con.md", timeout=30)
     if code == 404:
         return {"status": "skipped", "meta": {"trace": [f"no archive for {year}"]}}
-    if code != 200:
+    if code != 200 or not md:
         return {"status": "failed", "meta": {"trace": [f"HTTP {code} for {year}"]}}
     records = parse_agenda_md(md, year)
     say(f"{year}: {len(records)} talks from markdown agenda")
@@ -91,52 +104,5 @@ def collect_year(year: int, log=None) -> dict:
 
 
 def collect(ctx: dict) -> dict[str, dict]:
-    from crawler.dataset import atomic_write_json
-
-    cache_dir = Path(ctx["cache_dir"])
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    captures: dict[str, dict] = dict(ctx["cache_read"])
-    if not captures:
-        for f in sorted(cache_dir.glob("*.json")):
-            try:
-                captures[f.stem] = json.loads(f.read_text(encoding="utf-8"))
-            except Exception:
-                continue
-    if ctx["use_cache"]:
-        return captures
-
-    def say(line: str):
-        print(f"    {line}")
-
-    wanted = set(ctx["events"]) if ctx["events"] else None
-    todo = []
-    for year in YEARS:
-        key = f"x33f-{year}"
-        if wanted and key not in wanted and str(year) not in wanted:
-            continue
-        if key in captures and captures[key].get("status") == "ok" and not ctx["refresh"]:
-            continue
-        todo.append((key, year))
-    if ctx["limit"]:
-        todo = todo[: ctx["limit"]]
-    say(f"to crawl: {len(todo)} year(s)")
-
-    for i, (key, year) in enumerate(todo):
-        print(f"[{i + 1}/{len(todo)}] x33fcon/{key}")
-        try:
-            cap = collect_year(year, log=say)
-        except Exception as e:
-            import traceback
-
-            traceback.print_exc()
-            print(f"    ERROR: {e!r} — continuing")
-            cap = {"status": "failed", "meta": {"trace": [f"exception: {e!r}"]}}
-        atomic_write_json(cache_dir / f"{key}.json", cap)
-        captures[key] = cap
-        if cap.get("status") == "ok":
-            print(f"    ok: {len(cap['records'])} talks")
-        elif cap.get("status") == "skipped":
-            print("    skipped")
-        else:
-            print("    FAILED")
-    return captures
+    items = [(f"x33f-{y}", y, {str(y)}) for y in YEARS]
+    return run_editions(ctx, ID, items, lambda y, log: collect_year(y, log=log))

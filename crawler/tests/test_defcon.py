@@ -1,4 +1,4 @@
-from crawler.confs.defcon import _match_video, parse_filename
+from crawler.confs.defcon import _match_video, clean_title, parse_filename
 from crawler.dataset import build_records
 
 
@@ -32,6 +32,26 @@ def test_parse_ignores_non_pdf():
     assert parse_filename("DEF CON 32 - Aapo Oksman - demo.mp4", 32) is None
 
 
+def test_clean_title_strips_media_server_marker():
+    assert (
+        clean_title("8 Out of 10 Banks in Belgium HATE This One Weird eID RCE - MEDIA SERVER Belgi")
+        == "8 Out of 10 Banks in Belgium HATE This One Weird eID RCE"
+    )
+
+
+def test_clean_title_strips_version_markers_and_dup_suffix():
+    assert clean_title("Bird Hunting Season The Final Flight - PDF v1") == "Bird Hunting Season The Final Flight"
+    assert clean_title("Beyond the Ceremony The 2026 Passkey Attack Surface - v2") == "Beyond the Ceremony The 2026 Passkey Attack Surface"
+    assert clean_title("Compounding Interest Exploiting the ATM Supply Chain - Burch (2)") == "Compounding Interest Exploiting the ATM Supply Chain - Burch"
+    assert clean_title("A Plain Title") == "A Plain Title"
+
+
+def test_parse_filename_dedupes_versioned_files_to_same_slug():
+    a = parse_filename("DEF CON 34 - Jon Gaines - Bird Hunting Season The Final Flight - PDF v1.pdf", 34)
+    b = parse_filename("DEF CON 34 - Jon Gaines - Bird Hunting Season The Final Flight - v1.pdf", 34)
+    assert a["title"] == b["title"]
+
+
 def test_video_match():
     talk = {"title": "MFT - Malicious Fungible Tokens", "track": "Adversary Village"}
     vids = [
@@ -41,6 +61,24 @@ def test_video_match():
     ]
     assert _match_video(vids, talk) == "u1"
     assert _match_video(vids, {"title": "Nope", "track": None}) is None
+
+
+def test_match_video_ignores_track_spelling_case():
+    talk = {"title": "Of Stochastic Parrots", "track": "Crypto & Privacy Village"}
+    vids = [{"track": "crypto & privacy village", "title": "Of Stochastic Parrots", "url": "v1"}]
+    assert _match_video(vids, talk) == "v1"
+
+
+def test_match_video_no_cross_track_match():
+    talk = {"title": "Same Title", "track": "BioHacking Village"}
+    vids = [{"track": "Car Hacking Village", "title": "Same Title", "url": "v1"}]
+    assert _match_video(vids, talk) is None
+
+
+def test_match_video_ignores_short_or_empty_titles():
+    vids = [{"track": None, "title": "Exploiting Firefox Everywhere", "url": "v1"}]
+    assert _match_video(vids, {"title": "", "track": None}) is None
+    assert _match_video(vids, {"title": "FX", "track": None}) is None
 
 
 def test_records_kind_injects_conference():
@@ -64,3 +102,4 @@ def test_records_kind_injects_conference():
     }
     out = build_records("dc-32", cap, conference="defcon")
     assert out[0]["conference"] == "defcon"
+    assert "conference" not in cap["records"][0]  # no in-place mutation

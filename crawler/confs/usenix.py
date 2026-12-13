@@ -1,50 +1,47 @@
 """USENIX Security adapter — usenix.org technical-sessions listings.
 
 The listing page embeds every paper as article.node-paper with h2 title link
-and a people line ("Name and Name, Affiliation; ..."). Abstracts and PDFs
-live on per-presentation pages — future enrichment; listing gives title,
-speakers, source link for the whole year in ONE request.
+and a people line ("Name and Name, Affiliation; ...").
 """
 from __future__ import annotations
 
-import json
 import re
-import time
-from pathlib import Path
+from urllib.parse import urljoin
 
 from bs4 import BeautifulSoup
 
-from crawler.net import curl_get
-from crawler.dataset import atomic_write_json
+from crawler.confs import run_editions
+from crawler.net import curl_get_retry, slugify
 
 ID = "usenix"
 NAME = "USENIX Security"
+SHORT_NAME = "USENIX"
 DESCRIPTION = "USENIX Security Symposium - top-tier academic security research, since 1994."
 URL = "https://www.usenix.org/conference/byname/153"
 BASE = "https://www.usenix.org"
-YEARS = [2025, 2024, 2023, 2022, 2021, 2020, 2019, 2018, 2017, 2016, 2015]
+YEARS = [2026, 2025, 2024, 2023, 2022, 2021, 2020, 2019, 2018, 2017, 2016, 2015]
 
-
-def _slug(text: str) -> str:
-    return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")[:60] or "untitled"
-
-
-# Institution/affiliation markers (multi-language, case-insensitive). Segments
-# matching this are affiliations, never speaker names — the old English-only,
-# case-sensitive list let "Université de Lorraine", "CNRS", "ANSSI", … through.
+# Institution/affiliation/location markers (multi-language, case-insensitive).
 _ORG_HINT_RE = re.compile(
     r"(?i)\d|universit|institut|laborator|center|centre|college|school|academy|akademie"
-    r"|\b(?:lab|inc|corp|ltd|llc|gmbh|univ|cnrs|inria|loria|limos|anssi|cea|inp|epfl|eth|mines|isep)\b"
+    r"|ministry|department|faculty|research|group|systems|security|technologies|tech\b"
+    r"|\b(?:lab|inc|corp|ltd|llc|gmbh|univ|cnrs|inria|loria|limos|anssi|cea|inp|epfl|eth"
+    r"|mines|isep|mit|kaist|cmu|uc|ucla|ucsd|ucsb|nyu|ibm|google|meta|microsoft|amazon"
+    r"|apple|cloudflare|cisco|intel|nvidia|huawei|baidu|tencent|alibaba|ant|bytedance"
+    r"|tu\s+\w+|ku\s+\w+|rwth|kit|cispa|sri|nist|nsa|darpa"
+    r"|china|usa|uk|germany|france|switzerland|japan|korea|singapore|canada|australia"
+    r"|israel|netherlands|italy|spain|sweden|austria|belgium|poland|india|taiwan"
+    r"|independent\s+researcher)\b"
 )
 
 
 def parse_people(text: str) -> list[dict]:
     """"Cassidy Gibson and Daniel Olszewski, University of Florida; Name, MIT"
-    -> [{name, company}, ...]. Names within a block share the block's first
-    affiliation segment; segments that look like institutions never become
-    speakers."""
+    -> [{name, company}, ...]. Segments matching org/location markers or
+    all-caps acronyms become affiliations rather than speaker names, while
+    preserving authors that follow an affiliation within the same ';' block."""
     speakers = []
-    for block in re.split(r"[;·]|·", text):
+    for block in re.split(r"[;·]", text):
         block = block.strip(" ,;")
         if not block:
             continue
@@ -52,13 +49,14 @@ def parse_people(text: str) -> list[dict]:
         names: list[str] = []
         affil = None
         for seg in segments:
-            if _ORG_HINT_RE.search(seg):
+            is_acronym = bool(re.fullmatch(r"[A-Z]{2,8}(?:\s+[A-Z]{2,8})?", seg))
+            if _ORG_HINT_RE.search(seg) or is_acronym:
                 if affil is None:
                     affil = seg
                 continue
             for name in re.split(r"\s+and\s+", seg):
                 name = re.sub(r"^and\s+", "", name.strip(" ."))
-                if 2 < len(name) < 60:
+                if 2 <= len(name) < 60:
                     names.append(name)
         for name in names:
             speakers.append({"name": name, "company": affil, "role": None})
@@ -68,17 +66,10 @@ def parse_people(text: str) -> list[dict]:
 def collect_year(year: int, log=None) -> dict:
     say = log or (lambda s: None)
     url = f"{BASE}/conference/usenixsecurity{str(year)[2:]}/technical-sessions"
-    code = 0
-    html = ""
-    for attempt in range(3):
-        code, html = curl_get(url, timeout=60)
-        time.sleep(1.5)
-        if code == 404:
-            return {"status": "skipped", "meta": {"trace": [f"no page for {year}"]}}
-        if code == 200 and html:
-            break
-        time.sleep(10 * (attempt + 1))
-    else:
+    code, html = curl_get_retry(url, timeout=60, attempts=3, backoff=10.0, delay=1.5)
+    if code == 404:
+        return {"status": "skipped", "meta": {"trace": [f"no page for {year}"]}}
+    if code != 200 or not html:
         return {"status": "failed", "meta": {"trace": [f"HTTP {code} for {year}"]}}
 
     soup = BeautifulSoup(html, "lxml")
@@ -92,7 +83,7 @@ def collect_year(year: int, log=None) -> dict:
         if not a:
             continue
         title = a.get_text(" ", strip=True)
-        href = a.get("href", "")
+        href = (a.get("href") or "").strip()
         if not title or title.lower() in seen:
             continue
         seen.add(title.lower())
@@ -100,7 +91,7 @@ def collect_year(year: int, log=None) -> dict:
         speakers = parse_people(people.get_text(" ", strip=True)) if people else []
         records.append(
             {
-                "id": f"ux{str(year)[2:]}-{_slug(title)}",
+                "id": f"ux{str(year)[2:]}-{slugify(title)}",
                 "event": {"region": "us", "year": year, "label": f"USENIX {str(year)[2:]}"},
                 "title": title,
                 "speakers": speakers,
@@ -108,7 +99,7 @@ def collect_year(year: int, log=None) -> dict:
                 "track": None,
                 "files": {"slides": None, "whitepaper": None, "tool": None},
                 "video_url": None,
-                "source_url": href if href.startswith("http") else BASE + href,
+                "source_url": urljoin(url, href) if href else url,
             }
         )
     say(f"{year}: {len(records)} papers")
@@ -123,50 +114,5 @@ def collect_year(year: int, log=None) -> dict:
 
 
 def collect(ctx: dict) -> dict[str, dict]:
-    cache_dir = Path(ctx["cache_dir"])
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    captures: dict[str, dict] = dict(ctx["cache_read"])
-    if not captures:
-        for f in sorted(cache_dir.glob("*.json")):
-            try:
-                captures[f.stem] = json.loads(f.read_text(encoding="utf-8"))
-            except Exception:
-                continue
-
-    def say(line: str):
-        print(f"    {line}")
-
-    if ctx["use_cache"]:
-        return captures
-
-    wanted = set(ctx["events"]) if ctx["events"] else None
-    todo = []
-    for year in YEARS:
-        key = f"usenix-{year}"
-        if wanted and key not in wanted and str(year) not in wanted:
-            continue
-        if key in captures and captures[key].get("status") == "ok" and not ctx["refresh"]:
-            continue
-        todo.append((key, year))
-    if ctx["limit"]:
-        todo = todo[: ctx["limit"]]
-    say(f"to crawl: {len(todo)} year(s)")
-
-    for i, (key, year) in enumerate(todo):
-        print(f"[{i + 1}/{len(todo)}] usenix/{key}")
-        try:
-            cap = collect_year(year, log=say)
-        except Exception as e:
-            import traceback
-            traceback.print_exc()
-            print(f"    ERROR: {e!r} — continuing")
-            cap = {"status": "failed", "meta": {"trace": [f"exception: {e!r}"]}}
-        atomic_write_json(cache_dir / f"{key}.json", cap)
-        captures[key] = cap
-        if cap.get("status") == "ok":
-            print(f"    ok: {len(cap['records'])} papers")
-        elif cap.get("status") == "skipped":
-            print("    skipped (no page)")
-        else:
-            print("    FAILED")
-    return captures
+    items = [(f"usenix-{y}", y, {str(y)}) for y in YEARS]
+    return run_editions(ctx, ID, items, lambda y, log: collect_year(y, log=log), ok_label="papers")

@@ -5,6 +5,8 @@ No network, no Playwright. Everything here is unit-testable against fixtures.
 from __future__ import annotations
 
 import re
+from urllib.parse import urljoin
+
 from bs4 import BeautifulSoup
 
 REGION_LABEL = {"us": "US", "eu": "EU", "asia": "Asia"}
@@ -20,18 +22,29 @@ def strip_html(text) -> str:
     return BeautifulSoup(str(text), "lxml").get_text(" ", strip=True)
 
 
-def _norm_file_url(url) -> str | None:
+def _event_base_url(event: dict) -> str:
+    src = event.get("source_url")
+    if src and str(src).lower().startswith(("http://", "https://")):
+        return str(src)
+    return f"https://www.blackhat.com/{event['region']}-{str(event['year'])[2:]}/briefings.html"
+
+
+def _norm_file_url(url, base_url: str | None = None) -> str | None:
     if not url:
         return None
-    url = url.strip()
-    if not url or url.lower() in ("n/a", "tbd"):
+    url = str(url).strip()
+    if not url or url.startswith("#") or url.lower() in ("n/a", "tbd"):
+        return None
+    if base_url and not re.match(r"^[a-z][a-z0-9+.-]*:", url, re.I):
+        url = urljoin(base_url, url)
+    if not url.lower().startswith(("http://", "https://")):
         return None
     if url.startswith("http://i.blackhat.com"):
         url = "https://i.blackhat.com" + url[len("http://i.blackhat.com"):]
-    return url
+    return url.replace(" ", "%20")
 
 
-def _extract_files(bh_files) -> dict:
+def _extract_files(bh_files, base_url: str | None = None) -> dict:
     """bh_files is {} / [] / {slides:{label,url}, whitepaper:{...}, source_code:{...}}."""
     files = {"slides": None, "whitepaper": None, "tool": None}
     if not isinstance(bh_files, dict):
@@ -40,7 +53,7 @@ def _extract_files(bh_files) -> dict:
     for key, out in mapping.items():
         entry = bh_files.get(key)
         if isinstance(entry, dict):
-            files[out] = _norm_file_url(entry.get("url"))
+            files[out] = _norm_file_url(entry.get("url"), base_url)
     return files
 
 
@@ -78,6 +91,7 @@ def parse_event_json(event: dict, data: dict) -> list[dict]:
     if isinstance(sessions, list):
         sessions = {s.get("id"): s for s in sessions if isinstance(s, dict)}
 
+    base_url = _event_base_url(event)
     records = []
     for sid, s in sessions.items():
         if not isinstance(s, dict):
@@ -86,7 +100,7 @@ def parse_event_json(event: dict, data: dict) -> list[dict]:
             continue
         if str(s.get("cancelled") or "0") not in ("0", "", "None"):
             continue
-        files = _extract_files(s.get("bh_files"))
+        files = _extract_files(s.get("bh_files"), base_url)
         speakers = _join_speakers(s.get("speakers"), speakers_db)
         if not any(files.values()) and not speakers:
             continue  # breakfast / registration / lounge noise
@@ -126,8 +140,9 @@ def _title_from_filename(url: str) -> str:
 
 def _classify_legacy_anchor(a) -> str | None:
     """'slides' | 'whitepaper' | None for a legacy PDF anchor."""
-    href = (a.get("href") or "").lower()
-    if not href.endswith(".pdf"):
+    raw = (a.get("href") or "").strip()
+    path = raw.split("?", 1)[0].split("#", 1)[0].lower()
+    if not path.endswith(".pdf"):
         return None
     img = a.find("img")
     title = (img.get("title") or "").lower() if img else ""
@@ -135,32 +150,208 @@ def _classify_legacy_anchor(a) -> str | None:
         return "whitepaper"
     if "presentation" in title or "slide" in title:
         return "slides"
-    if "-wp" in href.rsplit("/", 1)[-1]:
+    fname = path.rsplit("/", 1)[-1]
+    if "-wp" in fname or "whitepaper" in fname or "white_paper" in fname:
         return "whitepaper"
     return "slides"
 
 
-def parse_legacy_html(event: dict, html: str) -> list[dict]:
-    """Legacy (<=2017) briefings pages: h2 title -> p abstract -> link-icon anchors -> 'presented by'."""
-    label = event_label(event["region"], event["year"])
-    soup = BeautifulSoup(html, "lxml")
-    records = []
+_NON_TALK_PDF_RE = re.compile(
+    r"(?:/(?:regforms|marketing|images)/|sponsor|brochure|prospectus|sample[-_ ]?submission|how[-_ ]?to[-_ ]?contact)",
+    re.I,
+)
 
-    for h in soup.find_all("h2"):
-        title = h.get_text(" ", strip=True)
-        if not title or len(title) < 8:
+
+def _split_speaker_names(text: str) -> list[dict]:
+    """Parse comma/semicolon/'and'-separated speaker names from legacy blocks."""
+    cleaned = re.sub(r"^\s*presented\s+by\s*:?\s*", "", text or "", flags=re.I)
+    speakers = []
+    seen: set[str] = set()
+    for chunk in re.split(r"[,;\n]+|\s+and\s+|\s*&\s*", cleaned, flags=re.I):
+        name = chunk.strip(" .-–:|")
+        if (
+            2 < len(name) < 60
+            and not any(d in name.lower() for d in ("http", "@", "www", "presented by", "black hat"))
+            and name.lower() not in seen
+        ):
+            seen.add(name.lower())
+            speakers.append({"name": name, "company": None, "role": None})
+    return speakers
+
+
+def _speaker_from_h3(text: str) -> dict | None:
+    """Parse 2008-style 'Name, Company/Title' inside an <h3>/<h4> tag."""
+    t = re.sub(r"\s+", " ", text or "").strip(" .-–")
+    if (
+        not t
+        or len(t) < 3
+        or re.match(r"^(?:track|date|time|room|location)\s*:", t, re.I)
+        or any(d in t.lower() for d in ("http", "@", "www", "black hat"))
+    ):
+        return None
+    if "," in t:
+        name, _, rest = t.partition(",")
+        name = name.strip(" .-–")
+        rest = rest.strip(" .-–")
+        if 2 < len(name) < 60:
+            return {"name": name, "company": rest[:80] or None, "role": None}
+    elif len(t) < 60:
+        return {"name": t, "company": None, "role": None}
+    return None
+
+
+def _parse_speakerbio_blocks(event: dict, soup: BeautifulSoup, label: str, base_url: str) -> list[dict]:
+    """eu-2012 layout: <div class='speakerbio'> with <h3>Speakers<span class='sub-speaker-title'>Title</span></h3>."""
+    bios = [d for d in soup.select("div.speakerbio") if d.select_one("span.sub-speaker-title")]
+    if len(bios) < 5:
+        return []
+    records = []
+    seen: set[str] = set()
+    for div in bios:
+        h3 = div.find("h3")
+        title_span = h3.find("span", class_="sub-speaker-title") if h3 else None
+        if not h3 or not title_span:
             continue
+        title = re.sub(r"\s+", " ", title_span.get_text(" ", strip=True))
+        if not title or len(title) < 6:
+            continue
+        # Speaker text lives in h3 outside the sub-speaker-title span
+        raw_h3 = h3.get_text(" ", strip=True)
+        spk_txt = raw_h3.replace(title, "", 1).strip(" -–:,")
+        speakers = []
+        for chunk in re.split(r"\s+-\s+|,|;|\s+and\s+", spk_txt, flags=re.I):
+            name = chunk.strip(" .-–")
+            if 2 < len(name) < 60:
+                speakers.append({"name": name, "company": None, "role": None})
+        files = {"slides": None, "whitepaper": None, "tool": None}
+        for a in div.find_all("a", href=True):
+            kind = _classify_legacy_anchor(a)
+            if kind and not files[kind]:
+                files[kind] = _norm_file_url(a.get("href"), base_url)
+        if not any(files.values()) and not speakers:
+            continue
+        abstract = " ".join(
+            p.get_text(" ", strip=True) for p in div.find_all("p") if len(p.get_text(strip=True)) > 40
+        )[:4000]
+        rid = f"{label.lower().replace('-', '')}-{re.sub(r'[^a-z0-9]+', '-', title.lower()).strip('-')[:60]}"
+        if rid in seen:
+            continue
+        seen.add(rid)
+        records.append({
+            "id": rid,
+            "event": {"region": event["region"], "year": event["year"], "label": label},
+            "title": title,
+            "speakers": speakers[:6],
+            "abstract": abstract,
+            "track": None,
+            "files": files,
+            "video_url": None,
+            "source_url": event.get("source_url"),
+        })
+    return records
+
+
+def _parse_inverted_h2_speaker_divs(event: dict, soup: BeautifulSoup, label: str, base_url: str) -> list[dict]:
+    """eu-2009 layout: unclassed <div><h2>Speaker Name</h2><h3>Talk Title</h3><hr/>...pdf.
+    Strictly requires h2 BEFORE h3 (excludes us-2009 h3-before-h2 and 2008 oddbox/evenbox)."""
+    candidates = []
+    for div in soup.find_all("div"):
+        if div.find("div") or div.get("class"):
+            continue
+        h2 = div.find("h2")
+        h3 = h2.find_next_sibling("h3") if h2 else None
+        if not (h2 and h3) or h2.find_previous_sibling("h3"):
+            continue
+        if not div.find("a", href=lambda x: x and ".pdf" in x.lower()):
+            continue
+        spk_txt = re.sub(r"\s+", " ", h2.get_text(" ", strip=True))
+        title = re.sub(r"\s+", " ", h3.get_text(" ", strip=True))
+        if len(spk_txt) < 55 and ":" not in spk_txt and len(title) >= 8:
+            candidates.append((div, spk_txt, title))
+    if len(candidates) < 5:
+        return []
+    records = []
+    seen: set[str] = set()
+    for div, spk_txt, title in candidates:
+        files = {"slides": None, "whitepaper": None, "tool": None}
+        for a in div.find_all("a", href=True):
+            kind = _classify_legacy_anchor(a)
+            if kind and not files[kind]:
+                files[kind] = _norm_file_url(a.get("href"), base_url)
+        if not any(files.values()):
+            continue
+        rid = f"{label.lower().replace('-', '')}-{re.sub(r'[^a-z0-9]+', '-', title.lower()).strip('-')[:60]}"
+        if rid in seen:
+            continue
+        seen.add(rid)
+        records.append({
+            "id": rid,
+            "event": {"region": event["region"], "year": event["year"], "label": label},
+            "title": title,
+            "speakers": _split_speaker_names(spk_txt)[:6],
+            "abstract": "",
+            "track": None,
+            "files": files,
+            "video_url": None,
+            "source_url": event.get("source_url"),
+        })
+    return records
+
+
+def parse_legacy_html(event: dict, html: str) -> list[dict]:
+    """Legacy (<=2017) briefings pages across 2008-2017 layouts."""
+    label = event_label(event["region"], event["year"])
+    base_url = _event_base_url(event)
+    soup = BeautifulSoup(html, "lxml")
+
+    # Layout 1: eu-2012 div.speakerbio cards
+    bio_records = _parse_speakerbio_blocks(event, soup, label, base_url)
+    if bio_records:
+        return bio_records
+
+    # Layout 2: eu-2009 inverted <h2>Speaker</h2><h3>Title</h3> divs
+    inv_records = _parse_inverted_h2_speaker_divs(event, soup, label, base_url)
+    if inv_records:
+        return inv_records
+
+    # Layout 3: standard <h2> talk title blocks (2008-2017)
+    records = []
+    seen_ids: set[str] = set()
+    for h in soup.find_all("h2"):
+        title = re.sub(r"\s+", " ", h.get_text(" ", strip=True))
+        if not title or len(title) < 8 or "media legend" in title.lower():
+            continue
+        # eu-2013 & us-2012 wrap <h2 class="briefing-title"> inside an <a>
+        anchor = h.parent if (h.parent and h.parent.name == "a") else h
+        parent_box = anchor.parent
+        # True when this h2 is the sole talk inside its parent box (e.g. 2008 oddbox/evenbox_panel)
+        single_talk_box = bool(
+            parent_box and parent_box.name == "div" and len(parent_box.find_all("h2")) == 1
+        )
+
         block: list = []
+        speakers: list[dict] = []
+        track: str | None = None
         speakers_text = ""
         mode = "main"
-        for sib in h.find_next_siblings():
+        for sib in anchor.find_next_siblings():
             if not getattr(sib, "name", None):
-                continue  # skip NavigableStrings/comments
+                continue
             if sib.name in ("h1", "h2"):
                 break
             if sib.name in ("h3", "h4"):
-                if "presented by" in sib.get_text(" ", strip=True).lower():
+                txt = sib.get_text(" ", strip=True)
+                if "presented by" in txt.lower():
                     mode = "speakers"
+                    continue
+                if single_talk_box:
+                    m_tr = re.match(r"^track\s*:\s*(.+)$", txt, re.I)
+                    if m_tr:
+                        track = m_tr.group(1).strip() or None
+                    else:
+                        sp = _speaker_from_h3(txt)
+                        if sp:
+                            speakers.append(sp)
                     continue
                 break
             if mode == "speakers":
@@ -174,58 +365,103 @@ def parse_legacy_html(event: dict, html: str) -> list[dict]:
             for a in el.find_all("a") if el.name != "a" else [el]:
                 kind = _classify_legacy_anchor(a)
                 if kind and not files[kind]:
-                    files[kind] = _norm_file_url(a.get("href"))
+                    files[kind] = _norm_file_url(a.get("href"), base_url)
             if el.name == "p" and not abstract and len(el.get_text(strip=True)) > 80:
                 abstract = el.get_text(" ", strip=True)
 
         if not any(files.values()):
             continue
 
-        speakers = []
-        for chunk in re.split(r"[,;\n]+| and ", speakers_text):
-            name = chunk.strip(" .-–")
-            if 2 < len(name) < 60 and not any(d in name for d in ("http", "@", "www")):
-                speakers.append({"name": name, "company": None, "role": None})
+        if speakers_text:
+            speakers.extend(_split_speaker_names(speakers_text))
 
+        # 2012-2017: sibling <div class="presented-by"> / <div>Presented By ...</div> next to span-13/span-14
+        if not speakers and parent_box:
+            next_div = parent_box.find_next_sibling("div")
+            if next_div:
+                nd_text = next_div.get_text(" ", strip=True)
+                if re.match(r"^\s*presented\s+by\b", nd_text, re.I):
+                    links = [
+                        a.get_text(" ", strip=True)
+                        for a in next_div.find_all("a")
+                        if 2 < len(a.get_text(" ", strip=True)) < 60
+                    ]
+                    if links:
+                        speakers.extend({"name": n, "company": None, "role": None} for n in links)
+                    else:
+                        speakers.extend(_split_speaker_names(nd_text))
+
+        # 2009-2011: <h3>Speaker Name(s)</h3> immediately preceding <h2>Title</h2>
+        if not speakers:
+            for prev in anchor.find_previous_siblings():
+                if not getattr(prev, "name", None):
+                    continue
+                if prev.name in ("h1", "h2", "hr"):
+                    break
+                if prev.name == "h3":
+                    speakers.extend(_split_speaker_names(prev.get_text(" ", strip=True)))
+                    break
+
+        rid = f"{label.lower().replace('-', '')}-{re.sub(r'[^a-z0-9]+', '-', title.lower()).strip('-')[:60]}"
+        if rid in seen_ids:
+            continue
+        seen_ids.add(rid)
         records.append(
             {
-                "id": f"{label.lower().replace('-', '')}-{re.sub(r'[^a-z0-9]+', '-', title.lower()).strip('-')[:60]}",
+                "id": rid,
                 "event": {"region": event["region"], "year": event["year"], "label": label},
                 "title": title,
                 "speakers": speakers[:6],
                 "abstract": abstract[:4000],
-                "track": None,
+                "track": track,
                 "files": files,
                 "video_url": None,
                 "source_url": event.get("source_url"),
             }
         )
 
-    # Flat fallback for years without h2 blocks: one record per slides-anchor.
+    # Flat fallback for pages without structured blocks: filter out brochure/sponsor junk.
     if len(records) < 5:
-        records = []
-        for a in soup.find_all("a", href=lambda h: h and h.lower().endswith(".pdf")):
+        by_id: dict[str, dict] = {}
+        flat: list[dict] = []
+        _BAD_HEADING = re.compile(r"^(?:presented by|track\s*:|keynote\s*:|day\s*\d)", re.I)
+        for a in soup.find_all("a", href=True):
             kind = _classify_legacy_anchor(a)
-            if kind != "slides":
+            if kind not in ("slides", "whitepaper"):
                 continue
-            url = _norm_file_url(a.get("href"))
+            url = _norm_file_url(a.get("href"), base_url)
+            if not url or _NON_TALK_PDF_RE.search(url):
+                continue
             heading = a.find_previous(["h1", "h2", "h3", "h4", "b", "strong"])
             title = heading.get_text(" ", strip=True) if heading else ""
-            if not title or len(title) < 8 or title.lower() == "presented by":
-                title = _title_from_filename(url or "")
-            records.append(
-                {
-                    "id": f"{label.lower().replace('-', '')}-{re.sub(r'[^a-z0-9]+', '-', title.lower()).strip('-')[:60]}",
-                    "event": {"region": event["region"], "year": event["year"], "label": label},
-                    "title": title,
-                    "speakers": [],
-                    "abstract": "",
-                    "track": None,
-                    "files": {"slides": url, "whitepaper": None, "tool": None},
-                    "video_url": None,
-                    "source_url": event.get("source_url"),
-                }
-            )
+            if not title or len(title) < 8 or _BAD_HEADING.match(title) or _NON_TALK_PDF_RE.search(title):
+                title = _title_from_filename(url)
+                title = re.sub(r"\s+(?:slides|whitepaper|wp)$", "", title, flags=re.I).strip()
+            if not title or _NON_TALK_PDF_RE.search(title):
+                continue
+            rid = f"{label.lower().replace('-', '')}-{re.sub(r'[^a-z0-9]+', '-', title.lower()).strip('-')[:60]}"
+            existing = by_id.get(rid)
+            if existing is not None:
+                if not existing["files"][kind]:
+                    existing["files"][kind] = url
+                continue
+            files = {"slides": None, "whitepaper": None, "tool": None}
+            files[kind] = url
+            rec = {
+                "id": rid,
+                "event": {"region": event["region"], "year": event["year"], "label": label},
+                "title": title,
+                "speakers": [],
+                "abstract": "",
+                "track": None,
+                "files": files,
+                "video_url": None,
+                "source_url": event.get("source_url"),
+            }
+            by_id[rid] = rec
+            flat.append(rec)
+        if len(flat) > len(records):
+            records = flat
     return records
 
 
@@ -271,7 +507,7 @@ def parse_old_schedule(event: dict, html: str) -> list[dict]:
     records: list[dict] = []
     seen: set[str] = set()
 
-    def _push(title: str, speakers: list[dict], src: str) -> None:
+    def _push(title: str, speakers: list[dict]) -> None:
         title = re.sub(r"\s+", " ", title).strip()
         if len(title) < 8 or re.search(
             r"\bbreak\b|lunch|registration|reception|\bparty\b|sponsored by|location & times",
@@ -318,7 +554,7 @@ def parse_old_schedule(event: dict, html: str) -> list[dict]:
         for a in anchors:
             speakers.extend(_person_candidates(a.get_text(" ", strip=True)))
         dedup = {s["name"]: s for s in speakers}
-        _push(title, list(dedup.values()), str(td)[:60])
+        _push(title, list(dedup.values()))
 
     # Pattern B — h-heading/list panels where the anchor is the title
     for h in soup.find_all(["h5", "h4", "h3", "li"]):
@@ -336,7 +572,7 @@ def parse_old_schedule(event: dict, html: str) -> list[dict]:
         if not speaker_txt:
             m = re.search(r"-\s*([^–-]{3,80})$", h.get_text(" ", strip=True))
             speaker_txt = m.group(1) if m else ""
-        _push(title, _person_candidates(speaker_txt), str(h)[:60])
+        _push(title, _person_candidates(speaker_txt))
 
     return records
 
@@ -395,6 +631,7 @@ def parse_rendered_schedule(event: dict, html: str) -> list[dict]:
     JS-rendered DOM contain mis-nested tags that lxml silently truncates —
     observed losing all 124 harvested modals; html.parser keeps them."""
     label = event_label(event["region"], event["year"])
+    base_url = _event_base_url(event)
     soup = BeautifulSoup(html, "html.parser")
     records = []
     seen: set[str] = set()
@@ -412,16 +649,6 @@ def parse_rendered_schedule(event: dict, html: str) -> list[dict]:
         if key in seen:
             continue
         seen.add(key)
-        speakers = []
-        for sp in row.select("[itemprop=performers]"):
-            txt = sp.get_text(" ", strip=True)
-            txt = re.sub(r"^(Speaker[s]?|Contributor[s]?)\s*:?\s*", "", txt, flags=re.I)
-            txt = re.sub(r"\bContributor[s]?\s*:\s*", "", txt)
-            txt = re.sub(r"Location\s*:.*$", "", txt)
-            for name in re.split(r"[,;·]|\s{2,}|\s+and\s+", txt):
-                name = name.strip(" ,;·")
-                if 3 < len(name) < 50 and not re.search(r"\d|TBD|Speaker", name, re.I):
-                    speakers.append({"name": name, "company": None, "role": None})
         # detail modal harvested by the crawler is keyed cal_detail_<data-id>
         data_id = link.get("data-id")
         scope = None
@@ -431,16 +658,67 @@ def parse_rendered_schedule(event: dict, html: str) -> list[dict]:
             anchor = (link.get("href") or "").lstrip("#")
             scope = soup.find(id=re.compile(re.escape(anchor))) if anchor else None
         scope = scope or row
+
+        # Speakers:
+        # 1) Harvested modal carries name + role/company in span.session-speaker
+        # 2) Schedule row carries <div class="session-speakers"> (Black Hat
+        #    misspelled itemprop="preformers" from 2017-2025, fixed in 2026)
+        speakers = []
+        seen_spk: set[str] = set()
+        for sp_el in scope.select("span.session-speaker"):
+            a_spk = sp_el.select_one("a.speaker_link")
+            name = a_spk.get_text(" ", strip=True) if a_spk else ""
+            if not (2 < len(name) < 60) or name.lower() in seen_spk:
+                continue
+            seen_spk.add(name.lower())
+            title_el = sp_el.select_one("span.session-speaker-title")
+            role, company = None, None
+            if title_el:
+                st = title_el.get_text(" ", strip=True)
+                if "," in st:
+                    r_part, _, c_part = st.rpartition(",")
+                    role = r_part.strip() or None
+                    company = c_part.strip() or None
+                elif st:
+                    company = st
+            speakers.append({"name": name, "company": company, "role": role})
+        if not speakers:
+            for a_spk in row.select(".session-speakers a.speaker_link, [itemprop=performers] a, [itemprop=preformers] a"):
+                name = a_spk.get_text(" ", strip=True)
+                if 2 < len(name) < 60 and name.lower() not in seen_spk:
+                    seen_spk.add(name.lower())
+                    speakers.append({"name": name, "company": None, "role": None})
+        if not speakers:
+            for sp in row.select(".session-speakers, [itemprop=performers], [itemprop=preformers]"):
+                txt = sp.get_text(" ", strip=True)
+                txt = re.sub(r"\b(?:Speaker|Contributor|Panelist|Moderator)s?\s*:?\s*", "", txt, flags=re.I)
+                txt = re.sub(r"Location\s*:.*$", "", txt)
+                for name in re.split(r"[,;·]|\s{2,}|\s+and\s+", txt):
+                    name = name.strip(" ,;·")
+                    if 3 < len(name) < 50 and not re.search(r"\d|TBD|Speaker", name, re.I) and name.lower() not in seen_spk:
+                        seen_spk.add(name.lower())
+                        speakers.append({"name": name, "company": None, "role": None})
         files = {"slides": None, "whitepaper": None, "tool": None}
         for a2 in scope.find_all("a", href=True):
-            h = a2["href"]
+            h = a2["href"].strip()
+            if not h or h.startswith("#"):
+                continue
             label_txt = a2.get_text(" ", strip=True).lower()
-            is_slide_link = h.lower().endswith(".pdf") or "speakerdeck" in h or "slideshare" in h or "slide" in label_txt
+            is_slide_link = (
+                h.split("?", 1)[0].lower().endswith(".pdf")
+                or "speakerdeck" in h.lower()
+                or "slideshare" in h.lower()
+                or "slide" in label_txt
+            )
             if is_slide_link:
-                if "-wp" in h.rsplit("/", 1)[-1] and not files["whitepaper"]:
-                    files["whitepaper"] = _norm_file_url(h)
+                norm = _norm_file_url(h, base_url)
+                if not norm:
+                    continue
+                fname = h.split("?", 1)[0].rsplit("/", 1)[-1].lower()
+                if ("-wp" in fname or "whitepaper" in fname) and not files["whitepaper"]:
+                    files["whitepaper"] = norm
                 elif not files["slides"]:
-                    files["slides"] = _norm_file_url(h)
+                    files["slides"] = norm
         desc = scope.find(class_=re.compile("desc|abstract|session-detail", re.I))
         records.append(
             {
@@ -449,118 +727,6 @@ def parse_rendered_schedule(event: dict, html: str) -> list[dict]:
                 "title": title,
                 "speakers": speakers[:5],
                 "abstract": desc.get_text(" ", strip=True)[:4000] if desc else "",
-                "track": None,
-                "files": files,
-                "video_url": None,
-                "source_url": event.get("source_url"),
-            }
-        )
-    if records:
-        return records
-    # us-26 style: itemprop=summary links outside cal_content_Day; detail
-    # sections keyed by session id render below (or after clicking)
-    for a in soup.select("[itemprop=summary] a[data-id], a.sd_link[data-id]"):
-        title = a.get_text(" ", strip=True)
-        if not title or len(title) < 6:
-            continue
-        data_id = a.get("data-id")
-        key = title.lower()
-        if key in seen:
-            continue
-        seen.add(key)
-        row = a.find_parent("div") or a
-        speakers = []
-        perf = row.find("[itemprop=performers]") if row else None
-        if perf is None:
-            # siblings of the row div share the performers block
-            parent = a.parent
-            perf = parent and parent.find_next("[itemprop=performers]")
-        if perf:
-            txt = perf.get_text(" ", strip=True)
-            txt = re.sub(r"(Speaker|Contributor)s?\s*:?\s*", "", txt, flags=re.I)
-            txt = re.sub(r"Location\s*:.*$", "", txt)
-            for name in re.split(r"[,;·]|\s{2,}", txt):
-                name = re.sub(r"^(Speaker|Contributor)s?\s*:\s*", "", name.strip(), flags=re.I)
-                name = name.strip()
-                if 3 < len(name) < 50 and not re.search(r"TBD|Tracks|Format", name, re.I):
-                    speakers.append({"name": name, "company": None, "role": None})
-        files = {"slides": None, "whitepaper": None, "tool": None}
-        abstract = ""
-        detail = soup.find(id=f"cal_detail_{data_id}") if data_id else None
-        if detail is None and data_id:
-            detail = soup.find(id=re.compile(re.escape(data_id)))
-        if detail:
-            for a2 in detail.find_all("a", href=True):
-                h = a2["href"]
-                if h.lower().endswith(".pdf"):
-                    if "-wp" in h.rsplit("/", 1)[-1] and not files["whitepaper"]:
-                        files["whitepaper"] = _norm_file_url(h)
-                    elif not files["slides"]:
-                        files["slides"] = _norm_file_url(h)
-                elif not files["slides"] and "slide" in (a2.get_text(" ", strip=True).lower() + h.lower()):
-                    files["slides"] = _norm_file_url(h)
-            desc = detail.find(class_=re.compile("desc|abstract", re.I))
-            if desc:
-                abstract = desc.get_text(" ", strip=True)[:4000]
-        label = event_label(event["region"], event["year"])
-        records.append(
-            {
-                "id": f"{label.lower().replace('-', '')}-{re.sub(r'[^a-z0-9]+', '-', title.lower()).strip('-')[:60]}",
-                "event": {"region": event["region"], "year": event["year"], "label": label},
-                "title": title,
-                "speakers": speakers[:5],
-                "abstract": abstract,
-                "track": None,
-                "files": files,
-                "video_url": None,
-                "source_url": event.get("source_url"),
-            }
-        )
-    for li in soup.select("ul#cal_content_Day li"):
-        a = li.find("a", attrs={"href": re.compile("#")})
-        if not a:
-            continue
-        title_el = a.find(["h3", "h4", "strong", "b"]) or a
-        title = title_el.get_text(" ", strip=True)
-        if not title or len(title) < 6:
-            continue
-        key = title.lower()
-        if key in seen:
-            continue
-        seen.add(key)
-        # speakers: the rest of the row text minus the title
-        row_text = li.get_text(" ", strip=True).replace(title, " ", 1)
-        row_text = re.sub(r"\d{1,2}:\d{2}\s*-\s*\d{1,2}:\d{2}", " ", row_text)
-        speakers = [
-            {"name": s.strip(), "company": None, "role": None}
-            for s in re.split(r"\s{2,}|,|·", row_text)
-            if 3 < len(s.strip()) < 40 and not re.search(r"\d", s)
-        ][:5]
-        # detail modal for this session (id-matched) if rendered
-        files = {"slides": None, "whitepaper": None, "tool": None}
-        abstract = ""
-        anchor = (a.get("href") or "").lstrip("#")
-        detail = soup.find(id=re.compile(re.escape(anchor))) if anchor else None
-        scope = detail if detail else li
-        for link in scope.find_all("a", href=True):
-            href = link["href"]
-            if href.lower().endswith(".pdf"):
-                if "-wp" in href.rsplit("/", 1)[-1] and not files["whitepaper"]:
-                    files["whitepaper"] = _norm_file_url(href)
-                elif not files["slides"]:
-                    files["slides"] = _norm_file_url(href)
-            elif "i.blackhat.com" in href and not files["slides"]:
-                files["slides"] = _norm_file_url(href)
-        desc = scope.find(class_=re.compile("desc|abstract|session-detail", re.I))
-        if desc:
-            abstract = desc.get_text(" ", strip=True)[:4000]
-        records.append(
-            {
-                "id": f"{label.lower().replace('-', '')}-{re.sub(r'[^a-z0-9]+', '-', title.lower()).strip('-')[:60]}",
-                "event": {"region": event["region"], "year": event["year"], "label": label},
-                "title": title,
-                "speakers": speakers,
-                "abstract": abstract,
                 "track": None,
                 "files": files,
                 "video_url": None,

@@ -11,17 +11,11 @@ def test_json_candidates_variants():
     )
 
 
-def test_page_candidates_legacy_and_pre2013():
+def test_page_candidates_legacy_pre2013_and_json_era_excluded():
     legacy = page_candidates({"region": "asia", "year": 2015})
     assert legacy[0].endswith("/asia-15/briefings.html")
     assert any(u.endswith("archives.html") for u in legacy)
     pre = page_candidates({"region": "us", "year": 1997,
                            "urls": ["https://www.blackhat.com/bh-usa-97/"]})
     assert pre == ["https://www.blackhat.com/bh-usa-97/"]
-
-
-def test_cdx_newest_row_parsing():
-    # cdx rows: header + captures; newest = last row's timestamp
-    import json
-    rows = [["urlkey", "timestamp"], ["com,x)/a", "20240101"], ["com,x)/a", "20250420"]]
-    assert rows[-1][1] == "20250420"
+    assert page_candidates({"region": "eu", "year": 2021}) == []
