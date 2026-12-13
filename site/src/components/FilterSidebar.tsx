@@ -1,5 +1,5 @@
 import { cn } from "@/lib/utils"
-import { type ConferenceInfo } from "@/lib/types"
+import { safeHttpUrl, type ConferenceInfo } from "@/lib/types"
 
 export interface Filters {
   /** single selection: "conf|region|year" for an edition, "conf" for a whole
@@ -90,11 +90,11 @@ export function FilterSidebar({
               >
                 {g.conf.name}
               </button>
-              {g.conf.url && (
+              {safeHttpUrl(g.conf.url) && (
                 <a
-                  href={g.conf.url}
+                  href={safeHttpUrl(g.conf.url)!}
                   target="_blank"
-                  rel="noreferrer"
+                  rel="noopener noreferrer"
                   title={`${g.conf.name} official site`}
                   className="shrink-0 p-1 text-muted-foreground/0 group-hover/row:text-muted-foreground hover:!text-foreground transition-colors"
                 >

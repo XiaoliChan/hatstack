@@ -3,9 +3,9 @@ import { FilterSidebar, type EditionGroup, type Filters } from "@/components/Fil
 import { ResultRow } from "@/components/ResultRow"
 import { SearchBox } from "@/components/SearchBox"
 import { ThemeToggle } from "@/components/ThemeToggle"
-import { buildIndex, queryTerms, runSearch } from "@/lib/search"
+import { buildHighlightRegex, buildIndex, queryTerms, runSearch } from "@/lib/search"
 import {
-  conferenceList,
+  confShortName,
   editionKey,
   type Manifest,
   type Session,
@@ -16,46 +16,58 @@ const PAGE = 50
 export default function App() {
   const [manifest, setManifest] = useState<Manifest | null>(null)
   const [sessions, setSessions] = useState<Session[] | null>(null)
+  const [abstracts, setAbstracts] = useState<string[] | null>(null)
   const [loadError, setLoadError] = useState(false)
   const [query, setQuery] = useState(
     () => new URLSearchParams(window.location.search).get("q") ?? ""
   )
-  const [debounced, setDebounced] = useState(query)
+  const [debounced, setDebounced] = useState(() => query.trim())
   const [filters, setFilters] = useState<Filters>({ edition: null })
   const [page, setPage] = useState(1)
   const [showFilters, setShowFilters] = useState(false)
 
-  // tier 1: tiny manifest — header + sidebar render immediately
+  // tier 1: tiny manifest (~30KB gz) — header, sidebar AND first 50 talks render immediately
   useEffect(() => {
-    fetch(`${import.meta.env.BASE_URL}manifest.json?t=${Date.now()}`)
+    const ac = new AbortController()
+    fetch(`${import.meta.env.BASE_URL}manifest.json?t=${Date.now()}`, { signal: ac.signal })
       .then((r) => {
         if (!r.ok) throw new Error(String(r.status))
         return r.json()
       })
       .then(setManifest)
-      .catch(() => setLoadError(true))
+      .catch((e) => {
+        if (e?.name !== "AbortError") setLoadError(true)
+      })
+    return () => ac.abort()
   }, [])
 
-  // tier 2: version-addressed sessions (immutable -> browser-cached across
-  // visits); index builds on the main thread once (proven at 11k+ sessions)
-  const index = useMemo(
-    () => (sessions ? buildIndex(sessions) : null),
-    [sessions]
-  )
+  // tier 2: lightweight metadata for all 14k+ talks (~1.1MB gz, immutable cached)
+  // tier 3: index-aligned full abstracts (~3.2MB gz) fetched silently afterwards
   useEffect(() => {
     if (!manifest) return
+    const ac = new AbortController()
     const vtag = manifest.version.replace(/:/g, "")
-    fetch(`${import.meta.env.BASE_URL}sessions-v${vtag}.json`)
+    fetch(`${import.meta.env.BASE_URL}sessions-v${vtag}.json`, { signal: ac.signal })
       .then((r) => {
         if (!r.ok) throw new Error(String(r.status))
         return r.json()
       })
-      .then((sessions: Session[]) => setSessions(sessions))
-      .catch(() => setLoadError(true))
+      .then((data: Session[]) => {
+        setSessions(data)
+        return fetch(`${import.meta.env.BASE_URL}abstracts-v${vtag}.json`, { signal: ac.signal })
+      })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((abs: string[] | null) => {
+        if (abs) setAbstracts(abs)
+      })
+      .catch((e) => {
+        if (e?.name !== "AbortError") setLoadError(true)
+      })
+    return () => ac.abort()
   }, [manifest])
 
   useEffect(() => {
-    const t = setTimeout(() => setDebounced(query.trim()), 300)
+    const t = setTimeout(() => setDebounced(query.trim()), 200)
     return () => clearTimeout(t)
   }, [query])
 
@@ -64,16 +76,36 @@ export default function App() {
     if (debounced) params.set("q", debounced)
     else params.delete("q")
     const qs = params.toString()
+    const hash = window.location.hash
     window.history.replaceState(
       null,
       "",
-      qs ? `${window.location.pathname}?${qs}` : window.location.pathname
+      qs ? `${window.location.pathname}?${qs}${hash}` : `${window.location.pathname}${hash}`
     )
     setPage(1)
   }, [debounced])
 
   useEffect(() => setPage(1), [filters])
 
+  // Lazy search index: 0ms CPU on initial open; built only once user actually searches (~40-65ms)
+  const index = useMemo(
+    () => (sessions && debounced ? buildIndex(sessions, abstracts) : null),
+    [sessions, abstracts, Boolean(debounced)]
+  )
+  const sessionIndexById = useMemo(() => {
+    if (!sessions) return null
+    const map = new Map<string, number>()
+    for (let i = 0; i < sessions.length; i++) map.set(sessions[i].id, i)
+    return map
+  }, [sessions])
+
+  const confShortById = useMemo(() => {
+    const map = new Map<string, string>()
+    for (const c of manifest?.conferences ?? []) {
+      map.set(c.id, confShortName(c, c.id))
+    }
+    return map
+  }, [manifest])
 
   const groups = useMemo<EditionGroup[]>(() => {
     if (!manifest) return []
@@ -83,52 +115,75 @@ export default function App() {
       list.push(e)
       byConf.set(e.conference, list)
     }
-    return conferenceList(manifest)
-      .filter((c) => byConf.has(c.id))
-      .map((c) => ({
-        conf: c,
-        editions: (byConf.get(c.id) ?? []).map((e) => ({
-          key: e.key,
-          label: e.label,
-          count: e.count,
-        })),
-        count: (byConf.get(c.id) ?? []).reduce((n, e) => n + e.count, 0),
-      }))
+    const out: EditionGroup[] = []
+    for (const conf of manifest.conferences) {
+      const list = byConf.get(conf.id)
+      if (!list) continue
+      out.push({
+        conf,
+        editions: list.map((e) => ({ key: e.key, label: e.label, count: e.count })),
+        count: list.reduce((n, e) => n + e.count, 0),
+      })
+    }
+    return out
   }, [manifest])
 
+  // Show manifest.preview (first 50 talks w/ abstracts) immediately while full sessions load
+  const preview = manifest?.preview ?? null
   const results = useMemo(() => {
-    if (!sessions) return []
+    if (!sessions) {
+      if (!debounced && !filters.edition && preview) return preview
+      return []
+    }
     const edition = filters.edition
     const pool = edition
       ? sessions.filter((s) =>
-          edition.includes("|") ? editionKey(s) === edition : (s.conference ?? "blackhat") === edition
+          edition.includes("|") ? editionKey(s) === edition : s.conference === edition
         )
       : sessions
     if (!debounced) return pool
-    if (!index) return []
-    const byId = new Map(pool.map((s) => [s.id, s]))
-    return runSearch(index, debounced, new Set(pool.map((s) => s.id)))
-      .map((h) => byId.get(h.id))
+    if (!index || !sessionIndexById || pool.length === 0) return []
+    const allowed = edition ? new Set(pool.map((s) => s.id)) : undefined
+    return runSearch(index, debounced, allowed)
+      .map((h) => {
+        const idx = sessionIndexById.get(h.id)
+        return idx !== undefined ? sessions[idx] : undefined
+      })
       .filter((s): s is Session => !!s)
-  }, [sessions, filters, debounced, index])
+  }, [sessions, sessionIndexById, preview, filters, debounced, index])
 
-  const terms = useMemo(() => new Set(queryTerms(debounced)), [debounced])
+  const highlightRe = useMemo(
+    () => buildHighlightRegex(queryTerms(debounced)),
+    [debounced]
+  )
 
   const totalPages = Math.max(1, Math.ceil(results.length / PAGE))
-  const pageRows = results.slice((page - 1) * PAGE, page * PAGE)
+  const currentPage = Math.min(page, totalPages)
+  const pageRows = results.slice((currentPage - 1) * PAGE, currentPage * PAGE)
   const pageNumbers = useMemo(() => {
     const nums: (number | "…")[] = []
     for (let i = 1; i <= totalPages; i++) {
-      if (i <= 2 || i > totalPages - 2 || Math.abs(i - page) <= 1) nums.push(i)
+      if (i <= 2 || i > totalPages - 2 || Math.abs(i - currentPage) <= 1) nums.push(i)
       else if (nums[nums.length - 1] !== "…") nums.push("…")
     }
     return nums
-  }, [page, totalPages])
+  }, [currentPage, totalPages])
 
   const yearRange = useMemo(() => {
     const ys = (manifest?.editions ?? []).map((e) => e.year).filter((y) => y > 0)
     return ys.length ? `${Math.min(...ys)}–${Math.max(...ys)}` : ""
   }, [manifest])
+
+  // Resolve abstract text for a visible row (preview rows carry inline abstracts;
+  // full archive rows read from the index-aligned Tier 3 abstracts array)
+  const abstractFor = (s: Session): string | undefined => {
+    if (s.abstract) return s.abstract
+    if (abstracts && sessionIndexById) {
+      const idx = sessionIndexById.get(s.id)
+      if (idx !== undefined) return abstracts[idx] || undefined
+    }
+    return undefined
+  }
 
   return (
     <div className="min-h-dvh bg-background text-foreground">
@@ -179,7 +234,7 @@ export default function App() {
               filters={filters}
               setFilters={setFilters}
               groups={groups}
-              resultCount={results.length}
+              resultCount={sessions ? results.length : manifest.total}
               total={manifest.total}
               className={`${showFilters ? "block mb-6" : "hidden"} lg:block lg:sticky lg:top-6 lg:self-start lg:max-h-[calc(100dvh-5rem)] lg:overflow-y-auto sidebar-scroll pr-1`}
             />
@@ -193,19 +248,19 @@ export default function App() {
                   className="underline underline-offset-4"
                   href="https://github.com/XiaoliChan/hatstack"
                   target="_blank"
-                  rel="noreferrer"
+                  rel="noopener noreferrer"
                 >
                   repository
                 </a>
                 .
               </p>
             )}
-            {manifest && !sessions && !loadError && (
+            {manifest && !sessions && !loadError && (debounced || filters.edition || !preview) && (
               <p className="py-10 text-sm text-muted-foreground">
                 Loading {manifest.total.toLocaleString()} talks…
               </p>
             )}
-                        {sessions && results.length === 0 && (debounced || filters.edition) && (
+            {sessions && results.length === 0 && (debounced || filters.edition) && (
               <div className="py-10 text-sm text-muted-foreground">
                 <p>No talks match {debounced ? `“${debounced}”` : "these filters"}.</p>
                 <button
@@ -213,6 +268,7 @@ export default function App() {
                   className="mt-2 underline underline-offset-4 hover:text-foreground"
                   onClick={() => {
                     setQuery("")
+                    setDebounced("")
                     setFilters({ edition: null })
                   }}
                 >
@@ -221,15 +277,21 @@ export default function App() {
               </div>
             )}
             {pageRows.map((s) => (
-              <ResultRow key={s.id} s={s} terms={terms} />
+              <ResultRow
+                key={s.id}
+                s={s}
+                abstract={abstractFor(s)}
+                highlightRe={highlightRe}
+                confShort={confShortById.get(s.conference) ?? s.conference}
+              />
             ))}
             {totalPages > 1 && (
               <nav className="flex items-center justify-center gap-2 py-8" aria-label="Pagination">
                 <button
                   type="button"
-                  disabled={page === 1}
+                  disabled={currentPage <= 1}
                   onClick={() => {
-                    setPage((p) => p - 1)
+                    setPage((p) => Math.max(1, p - 1))
                     window.scrollTo({ top: 0 })
                   }}
                   className="h-8 px-3 rounded-md border border-line text-[13px] text-muted-foreground hover:text-foreground hover:border-foreground/40 transition-colors disabled:opacity-30 disabled:pointer-events-none"
@@ -249,10 +311,10 @@ export default function App() {
                         setPage(n)
                         window.scrollTo({ top: 0 })
                       }}
-                      aria-current={n === page ? "page" : undefined}
+                      aria-current={n === currentPage ? "page" : undefined}
                       className={
                         "h-8 min-w-8 px-2 rounded-md text-[13px] tabular-nums transition-colors " +
-                        (n === page
+                        (n === currentPage
                           ? "bg-foreground text-background"
                           : "border border-line text-muted-foreground hover:text-foreground hover:border-foreground/40")
                       }
@@ -263,9 +325,9 @@ export default function App() {
                 )}
                 <button
                   type="button"
-                  disabled={page === totalPages}
+                  disabled={currentPage >= totalPages}
                   onClick={() => {
-                    setPage((p) => p + 1)
+                    setPage((p) => Math.min(totalPages, p + 1))
                     window.scrollTo({ top: 0 })
                   }}
                   className="h-8 px-3 rounded-md border border-line text-[13px] text-muted-foreground hover:text-foreground hover:border-foreground/40 transition-colors disabled:opacity-30 disabled:pointer-events-none"
@@ -287,7 +349,7 @@ export default function App() {
               className="underline underline-offset-4 hover:text-muted-foreground"
               href="https://github.com/XiaoliChan/hatstack"
               target="_blank"
-              rel="noreferrer"
+              rel="noopener noreferrer"
             >
               Source &amp; crawler
             </a>

@@ -1,4 +1,3 @@
-import MiniSearch from "minisearch"
 import type { Session } from "./types"
 
 export interface SearchHit {
@@ -6,87 +5,129 @@ export interface SearchHit {
   score: number
 }
 
-export function buildIndex(sessions: Session[]): MiniSearch<{
-  id: string
-  title: string
-  speakers: string
-  abstract: string
-  compound: string
-}> {
-  const mini = new MiniSearch({
-    fields: ["title", "speakers", "abstract", "compound"],
-    storeFields: ["id"],
-  })
-  mini.addAll(
-    sessions.map((s) => {
-      const words =
-        `${s.title} ${s.abstract}`
-          .toLowerCase()
-          // unicode-aware: umlauts/ß are letters, not token boundaries
-          .split(/[^\p{L}\p{N}+#.]+/u)
-          .filter(Boolean)
-      // adjacent-token concatenations: "zero day" -> "zeroday",
-      // so separator-less queries match hyphenated/spaced text and vice versa
-      const compound = new Set<string>()
-      for (let i = 0; i < words.length - 1; i++) {
-        const joined = words[i] + words[i + 1]
-        if (joined.length <= 24) compound.add(joined)
-        const tri = words[i + 2] ? words[i] + words[i + 1] + words[i + 2] : ""
-        if (tri.length > 0 && tri.length <= 24) compound.add(tri)
-      }
-      return {
-        id: s.id,
-        title: s.title,
-        speakers: (s.speakers ?? []).map((p) => p.name).join(" "),
-        abstract: s.abstract ?? "",
-        compound: [...compound].join(" "),
-      }
-    })
-  )
-  return mini
+/** Lightweight zero-trie columnar index (~40-65ms build for 14k+ talks vs
+ * 25+ seconds for MiniSearch bigram/trigram tries, zero extra dependencies). */
+export interface SearchIndex {
+  ids: string[]
+  titles: string[]
+  titlesCompact: string[]
+  speakers: string[]
+  abstracts: string[]
+}
+
+export function buildIndex(sessions: Session[], abstracts?: string[] | null): SearchIndex {
+  const n = sessions.length
+  const ids = new Array<string>(n)
+  const titles = new Array<string>(n)
+  const titlesCompact = new Array<string>(n)
+  const speakers = new Array<string>(n)
+  const absLower = new Array<string>(n)
+  for (let i = 0; i < n; i++) {
+    const s = sessions[i]
+    ids[i] = s.id
+    const tl = s.title.toLowerCase()
+    titles[i] = tl
+    titlesCompact[i] = tl.replace(/[\s\-_./]+/g, "")
+    speakers[i] = (s.speakers ?? []).map((p) => p.name).join(" ").toLowerCase()
+    const ab = abstracts ? abstracts[i] : s.abstract
+    absLower[i] = ab ? ab.toLowerCase() : ""
+  }
+  return { ids, titles, titlesCompact, speakers, abstracts: absLower }
 }
 
 export function runSearch(
-  index: MiniSearch<{ id: string; title: string; speakers: string; abstract: string; compound: string }>,
+  index: SearchIndex,
   query: string,
-  allowed: Set<string>
+  allowed?: Set<string>
 ): SearchHit[] {
-  const opts = {
-    // compound (adjacent concatenations, e.g. "zero day"->"zeroday") ranks with
-    // titles so adjacent matches clearly outrank scattered all-terms matches
-    boost: { title: 3, compound: 3, speakers: 2, abstract: 1 } as Record<string, number>,
-    prefix: true,
-    fuzzy: 0.2,
-  }
-  const merged = new Map<string, number>()
-  for (const r of index.search(query, opts)) {
-    merged.set(r.id, (merged.get(r.id) ?? 0) + r.score)
-  }
-  // separator-less variant: "zero day" also matches text written "zeroday"
-  const tokens = query
-    .toLowerCase()
-    .split(/[^\p{L}\p{N}+#.]+/u)
-    .filter((t) => t.length >= 2)
-  if (tokens.length >= 2) {
-    for (const r of index.search(tokens.join(""), opts)) {
-      merged.set(r.id, (merged.get(r.id) ?? 0) + r.score)
+  const ql = query.trim().toLowerCase()
+  if (!ql) return []
+  const toks = ql.split(/[^\p{L}\p{N}+#.]+/u).filter(Boolean)
+  if (toks.length === 0) return []
+  const compactQuery = ql.replace(/[\s\-_./]+/g, "")
+  const joined = toks.length >= 2 ? toks.join("") : compactQuery
+  const useCompact = joined.length >= 3 && joined.length <= 26
+
+  const { ids, titles, titlesCompact, speakers, abstracts } = index
+  const hits: SearchHit[] = []
+  const n = ids.length
+
+  for (let i = 0; i < n; i++) {
+    const id = ids[i]
+    if (allowed && !allowed.has(id)) continue
+
+    const tl = titles[i]
+    const sp = speakers[i]
+    const ab = abstracts[i]
+    let score = 0
+
+    // Phrase & separator-less boost in title ("zero-day" <-> "zero day" <-> "zeroday")
+    const compactTitleHit = useCompact && titlesCompact[i].includes(joined)
+    if (tl.includes(ql)) score += 12
+    else if (compactTitleHit) score += 10
+    if (sp && sp.includes(ql)) score += 8
+
+    let matched = 0
+    for (let k = 0; k < toks.length; k++) {
+      const tok = toks[k]
+      let hit = false
+      if (tl.includes(tok)) {
+        score += 3
+        hit = true
+      }
+      if (sp && sp.includes(tok)) {
+        score += 2
+        hit = true
+      }
+      if (ab && ab.includes(tok)) {
+        score += 1
+        hit = true
+      }
+      if (hit) matched++
+    }
+
+    if (matched === toks.length || compactTitleHit || (useCompact && ab && ab.includes(joined))) {
+      hits.push({ id, score: score || 2 })
     }
   }
-  return [...merged]
-    .filter(([id]) => allowed.size === 0 || allowed.has(id)) // empty set = unrestricted
-    .map(([id, score]) => ({ id, score }))
-    .sort((a, b) => b.score - a.score)
+  hits.sort((a, b) => b.score - a.score)
+  return hits
 }
 
 export function queryTerms(query: string): string[] {
-  const tokens = query
+  const out: string[] = []
+  const add = (t: string) => {
+    if (t.length >= 2 && !out.includes(t)) out.push(t)
+  }
+  const raw = query
     .toLowerCase()
     .split(/[^\p{L}\p{N}+#.-]+/u)
-    .filter((t) => t.length >= 2)
+    .filter(Boolean)
     .slice(0, 8)
-  if (tokens.length >= 2) {
-    const joined = tokens.join("")
-    if (joined.length <= 26 && !tokens.includes(joined)) tokens.push(joined)
+  for (const tok of raw) {
+    add(tok)
+    if (tok.includes("-")) {
+      for (const part of tok.split("-")) add(part)
+    }
   }
-  return tokens
+  const parts = query
+    .toLowerCase()
+    .split(/[^\p{L}\p{N}+#.]+/u)
+    .filter(Boolean)
+  if (parts.length >= 2) {
+    const joined = parts.join("")
+    if (joined.length <= 26) add(joined)
+  }
+  return out.slice(0, 12)
+}
+
+/** Pre-compile a single longest-first RegExp for highlighting so "zeroday"
+ * matches whole instead of splitting into <mark>zero</mark><mark>day</mark>. */
+export function buildHighlightRegex(terms: string[]): RegExp | null {
+  if (terms.length === 0) return null
+  const pattern = [...terms]
+    .sort((a, b) => b.length - a.length)
+    .map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+    .join("|")
+  return new RegExp(`(${pattern})`, "gi")
 }

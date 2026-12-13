@@ -11,11 +11,7 @@
   --line: #e7e5e1;
   --mark-bg: #141413;
   --mark-fg: #fafaf9;
-  --primary: #141413;
-  --primary-foreground: #fafaf9;
   --accent: #edecea;
-  --accent-foreground: #141413;
-  --input: #cfcdc8;
   --ring: #141413;
 }
 
@@ -28,11 +24,7 @@
   --line: #232323;
   --mark-bg: #f5f5f4;
   --mark-fg: #0a0a0a;
-  --primary: #f5f5f4;
-  --primary-foreground: #0a0a0a;
   --accent: #1a1a1a;
-  --accent-foreground: #f5f5f4;
-  --input: #2e2e2e;
   --ring: #f5f5f4;
 }
 
@@ -43,11 +35,7 @@
   --color-abstract: var(--abstract);
   --color-border: var(--border);
   --color-line: var(--line);
-  --color-primary: var(--primary);
-  --color-primary-foreground: var(--primary-foreground);
   --color-accent: var(--accent);
-  --color-accent-foreground: var(--accent-foreground);
-  --color-input: var(--input);
   --color-ring: var(--ring);
   --font-sans: "Space Grotesk", ui-sans-serif, system-ui, sans-serif;
 }

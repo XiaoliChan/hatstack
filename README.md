@@ -4,51 +4,50 @@
 
 A searchable index of security-conference archives: talk titles, speakers,
 abstracts, and official slide / whitepaper / video links — Black Hat, DEF CON,
-CCC, USENIX Security and more, from 1984 to today, in one page.
+CCC, Virus Bulletin, USENIX Security and more, from 1984 to today, in one page.
 
 **Live site:** <https://xiaolichan.github.io/hatstack/>
 
 ## What's indexed
 
-| conference | span | channel | status |
-|---|---|---|---|
-| Black Hat (US/EU/Asia) | 1997– | Wayback Machine (≤2025) + live capture (2026–) | ✅ |
-| DEF CON (+ villages) | 1993– | `media.defcon.org` static autoindex | ✅ |
-| CCC family (Congress/Camp/GPN/EH/MRMCD/DS/FiffKon/DIVOC) | 1984– | `api.media.ccc.de` JSON API | ✅ |
-| USENIX Security | 2015– | static listing pages | ✅ |
-| OffensiveCon | 2020– | static speaker pages | ✅ |
-| Red Team Village | — | SPA render (Playwright) | 🔄 parser tuning |
-| x33fcon | 2017– | SPA render (Playwright) | 🔄 parser tuning |
-| Troopers / Nullcon / hack.lu / HITB / small cons / BSides family | — | — | 📋 roadmap |
+| conference | span | channel |
+|---|---|---|
+| Black Hat (US/EU/Asia) | 1997– | Wayback Machine (≤2025) + live Playwright capture (2026–) |
+| DEF CON (+ villages) | 1993– | `media.defcon.org` static autoindex |
+| CCC family (Congress/Camp/GPN/EH/MRMCD/DS/FiffKon/DIVOC/FrOSCon) | 1984– | `api.media.ccc.de` JSON API |
+| Virus Bulletin | 2002– | `virusbulletin.com` programme archives (Playwright) |
+| USENIX Security | 2015– | static technical-sessions listings |
+| x33fcon | 2017– | static MDwiki markdown agendas |
+| Pretalx (SEC-T) | 2018– | Pretalx schedule JSON export |
+| OffensiveCon | 2020– | static speaker pages |
+| KCon | 2021– | static per-year agenda pages |
+| DeepSec | 2007– | `deepsec.net/docs/` static autoindex |
 
-Monthly GitHub Actions runs refresh everything and commit the dataset;
-partial runs merge into the committed dataset (never wipe).
+Monthly GitHub Actions runs refresh all registered adapters and commit the
+updated dataset; partial runs merge into the committed dataset (never wipe).
 
 ## How it works
 
 ```
-conference sites ──(one adapter per conf, crawler/confs/)──▶ dataset/dataset.json
-dataset/dataset.json ──(Vite + React + shadcn/ui + MiniSearch)──▶ GitHub Pages
+conference sites ──(crawler/confs/)──▶ dataset/dataset.json
+dataset/dataset.json ──(copy-dataset.mjs → 3-tier manifest + sessions + abstracts)──▶ Vite + React ──▶ GitHub Pages
 ```
 
 Each adapter picks the cheapest channel that works:
 
-- **official JSON APIs** — CCC (`api.media.ccc.de`)
-- **static autoindexes via curl** — DEF CON (`media.defcon.org`; its CDN
-  rejects urllib3's TLS fingerprint, so listings go through subprocess curl)
-- **static listing pages** — USENIX Security, OffensiveCon
-- **Wayback Machine** — Black Hat ≤2025 (sidesteps blackhat.com's Cloudflare
-  entirely: newest 200 capture via `id_` original-byte fetches, 429 backoff)
-- **headless Chromium render** — JS-shell sites (x33fcon, Red Team Village);
-  Black Hat ≥2026 uses the fresh-browser-per-event + XHR-capture engine that
-  solved its Cloudflare challenge
-- **one fresh browser per event** where a challenge must be passed
+- **official JSON APIs** — CCC (`api.media.ccc.de`), Pretalx (`schedule.json`)
+- **static autoindexes via curl** — DEF CON (`media.defcon.org`), DeepSec (`deepsec.net/docs/`)
+- **static HTML / Markdown** — USENIX Security, OffensiveCon, x33fcon, KCon
+- **Wayback Machine** — Black Hat ≤2025 (sidesteps Cloudflare via `id_` original-byte fetches + 429 backoff)
+- **headless Chromium (Playwright)** — Black Hat ≥2026 and Virus Bulletin (`NEEDS_BROWSER = True`)
 
-The site is a single page: instant search (MiniSearch, field-weighted
-title > speakers > abstract, separator-insensitive — `zero-day`, `zero day`
-and `zeroday` all match, adjacent compounds only), conference × region ×
-year filters, shareable `?q=` links, dark by default. Files are hotlinked to
-their official hosts — nothing is mirrored.
+The site is a single page with 3-tier progressive loading: instant first-paint
+from `manifest.json` (sidebar + first 50 talks), immutable version-addressed
+`sessions-v*.json` (all talk metadata) and lazy `abstracts-v*.json`, instant
+lazy client-side search (field-weighted title > speakers > abstract,
+separator-insensitive), conference × region × year filters, shareable `?q=`
+links, and dark by default. Files are hotlinked to their official hosts —
+nothing is mirrored.
 
 ## Add a conference
 
@@ -56,34 +55,39 @@ their official hosts — nothing is mirrored.
 crawler/confs/<id>.py   # ID, NAME, collect(ctx) -> {event_key: capture}
 ```
 
-Register the id in `crawler/confs/__init__.py`, parse into the shared session
-schema (see `defcon.py` for the simplest full example), add tests, done — the
-workflow, dataset merge and site filters pick it up automatically.
+Register the id in `crawler/confs/__init__.py` (optionally set `SHORT_NAME` and
+`NEEDS_BROWSER = True`), parse into the shared session schema (see `defcon.py`
+or `offensivecon.py`), and add unit tests. The crawl matrix, dataset merge, and
+site filters pick it up automatically.
 
 ## Usage
 
 - **Search:** use the site. `/` focuses the box.
-- **Re-crawl:** Actions → *Crawl* → *Run workflow* (limit / events / confs /
-  refresh / commit), or locally:
+- **Re-crawl:** Actions → *Crawl* → *Run workflow* (`confs` / `events` /
+  `refresh`), or locally:
   ```bash
-  pip install -r crawler/requirements.txt && playwright install chromium --with-deps
+  pip install -r crawler/requirements-dev.txt
+  # optional, only needed for browser adapters (blackhat, vb):
+  pip install -r crawler/requirements-browser.txt && playwright install chromium --with-deps
+
   python -m crawler crawl                    # all conferences
   python -m crawler crawl --confs defcon ccc # just some
-  pytest crawler/tests                       # 21 tests
+  python -m crawler crawl --use-cache        # offline rebuild from crawler/cache/
+  python -m pytest crawler/tests             # 67 tests
   ```
 - **Bulk PDFs** (this repo's original purpose): Actions → *Download PDFs* →
-  pick an event (e.g. `US-24`) → grab the tarball artifact.
+  pick an event (e.g. `US-24` or `DC 34`) → grab the tarball artifact.
 
 ## Repository layout
 
 | path | what |
 |---|---|
-| `crawler/confs/` | per-conference adapters |
-| `crawler/{events,wayback,capture,render,net,parse,dataset,cli}.py` | shared engine |
-| `dataset/` | `dataset.json` + completeness report (committed, auto-refreshed) |
+| `crawler/confs/` | per-conference adapters + shared `run_editions` runner |
+| `crawler/{events,wayback,capture,net,parse,dataset,cli}.py` | shared engine |
+| `dataset/` | `dataset.json` + completeness reports (`report/summary.md`, `report/<conf>.md`) |
 | `crawler/cache/` | raw captures per conf (committed → incremental runs) |
-| `site/` | Vite + React + TS + shadcn/ui front-end |
-| `.github/workflows/` | Crawl (monthly), Site (Pages), Download PDFs, Egress Probe |
+| `site/` | Vite + React + TS + Tailwind front-end (3-tier progressive loader) |
+| `.github/workflows/` | Crawl (monthly), Site (Pages, auto-triggered by Crawl), Download PDFs |
 
 ## Credits & license
 
