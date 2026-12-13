@@ -67,7 +67,7 @@ export function FilterSidebar({
 
   return (
     <aside className={className} aria-label="Filters">
-      <p className="mb-3 text-[13px] text-muted-foreground tabular-nums">
+      <p className="mb-3 text-[13px] text-muted-foreground tabular-nums" aria-live="polite">
         {resultCount === total
           ? `${total.toLocaleString()} talks`
           : `${resultCount.toLocaleString()} of ${total.toLocaleString()}`}
@@ -82,6 +82,7 @@ export function FilterSidebar({
               <button
                 type="button"
                 onClick={() => toggleConf(g)}
+                aria-pressed={confActive(g)}
                 title={confActive(g) ? "Show all conferences" : `Show only ${g.conf.name}`}
                 className={cn(
                   "min-w-0 text-left text-[14px] font-semibold truncate rounded-md px-2.5 py-1 transition-colors",
@@ -96,7 +97,8 @@ export function FilterSidebar({
                   target="_blank"
                   rel="noopener noreferrer"
                   title={`${g.conf.name} official site`}
-                  className="shrink-0 p-1 text-muted-foreground/0 group-hover/row:text-muted-foreground hover:!text-foreground transition-colors"
+                  aria-label={`${g.conf.name} official site`}
+                  className="shrink-0 p-1 text-muted-foreground/0 group-hover/row:text-muted-foreground focus-visible:text-muted-foreground hover:!text-foreground transition-colors"
                 >
                   <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                     <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />

@@ -95,10 +95,12 @@ jobs:
           # Only collect files modified or created by THIS run so concurrent
           # dispatches never overwrite newer remote captures with stale copies.
           while IFS= read -r -d '' f; do
-            [ -f "$f" ] && cp "$f" "/tmp/cache-out/$CONF/"
+            if [ -f "$f" ]; then
+              cp "$f" "/tmp/cache-out/$CONF/"
+            fi
           done < <(
             {
-              git diff --name-only -z -- "crawler/cache/$CONF/"
+              git diff --name-only --diff-filter=AM -z -- "crawler/cache/$CONF/"
               git ls-files --others --exclude-standard -z -- "crawler/cache/$CONF/"
             } | sort -zu
           )
@@ -117,11 +119,16 @@ jobs:
     runs-on: ubuntu-latest
     needs: [setup, crawl]
     if: ${{ !cancelled() && needs.setup.result == 'success' && (needs.crawl.result == 'success' || needs.crawl.result == 'failure') && github.ref == 'refs/heads/main' }}
+    concurrency:
+      group: crawl-assemble
+      cancel-in-progress: false
     timeout-minutes: 15
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: main
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -138,15 +145,37 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           # reset --hard to remote FIRST (working tree + index both move), then
-          # re-merge ONLY changed files from this run and rebuild.
+          # merge changed cache files through save_capture_if_better so a slow
+          # scheduled run never clobbers a fresher/better capture landed in the meantime.
           merge_artifacts() {
-            mkdir -p crawler/cache
-            for d in /tmp/artifacts/cache-*; do
-              [ -d "$d" ] || continue
-              name="${d##*/cache-}"
-              mkdir -p "crawler/cache/$name"
-              cp -r "$d"/. "crawler/cache/$name/"
-            done
+            python - <<'PY'
+          import json
+          from pathlib import Path
+          from crawler.confs import save_capture_if_better
+
+          art_root = Path("/tmp/artifacts")
+          for d in sorted(art_root.glob("cache-*")):
+              if not d.is_dir():
+                  continue
+              conf_id = d.name[len("cache-"):]
+              cache_dir = Path("crawler/cache") / conf_id
+              cache_dir.mkdir(parents=True, exist_ok=True)
+              existing = {}
+              for f in cache_dir.glob("*.json"):
+                  try:
+                      data = json.loads(f.read_text(encoding="utf-8"))
+                      if isinstance(data, dict):
+                          existing[f.stem] = data
+                  except Exception:
+                      pass
+              for f in sorted(d.glob("*.json")):
+                  try:
+                      cap = json.loads(f.read_text(encoding="utf-8"))
+                  except Exception:
+                      continue
+                  if isinstance(cap, dict):
+                      save_capture_if_better(cache_dir, existing, f.stem, cap, conf_id=conf_id)
+          PY
           }
           for i in 1 2 3 4; do
             git fetch -q origin main

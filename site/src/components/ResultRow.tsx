@@ -95,21 +95,23 @@ export function ResultRow({
           <Highlight text={absText} regex={highlightRe} />
         </p>
       )}
-      <p className="mt-2.5 flex flex-wrap items-baseline gap-x-5 gap-y-1 text-[13px]">
-        {slidesUrl && <FileLink href={slidesUrl}>Slides</FileLink>}
-        {whitepaperUrl && <FileLink href={whitepaperUrl}>Whitepaper</FileLink>}
-        {toolUrl && <FileLink href={toolUrl}>Tool</FileLink>}
-        {videoUrl && <FileLink href={videoUrl}>Video</FileLink>}
-        {long && (
-          <button
-            type="button"
-            className="text-muted-foreground underline underline-offset-4 hover:text-foreground"
-            onClick={() => setExpanded((v) => !v)}
-          >
-            {expanded ? "less" : "more"}
-          </button>
-        )}
-      </p>
+      {(slidesUrl || whitepaperUrl || toolUrl || videoUrl || long) && (
+        <p className="mt-2.5 flex flex-wrap items-baseline gap-x-5 gap-y-1 text-[13px]">
+          {slidesUrl && <FileLink href={slidesUrl}>Slides</FileLink>}
+          {whitepaperUrl && <FileLink href={whitepaperUrl}>Whitepaper</FileLink>}
+          {toolUrl && <FileLink href={toolUrl}>Tool</FileLink>}
+          {videoUrl && <FileLink href={videoUrl}>Video</FileLink>}
+          {long && (
+            <button
+              type="button"
+              className="text-muted-foreground underline underline-offset-4 hover:text-foreground"
+              onClick={() => setExpanded((v) => !v)}
+            >
+              {expanded ? "less" : "more"}
+            </button>
+          )}
+        </p>
+      )}
     </article>
   )
 }

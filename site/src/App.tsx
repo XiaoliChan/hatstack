@@ -22,6 +22,7 @@ export default function App() {
     () => new URLSearchParams(window.location.search).get("q") ?? ""
   )
   const [debounced, setDebounced] = useState(() => query.trim())
+  const [hasSearched, setHasSearched] = useState(() => Boolean(query.trim()))
   const [filters, setFilters] = useState<Filters>({ edition: null })
   const [page, setPage] = useState(1)
   const [showFilters, setShowFilters] = useState(false)
@@ -54,11 +55,14 @@ export default function App() {
       })
       .then((data: Session[]) => {
         setSessions(data)
-        return fetch(`${import.meta.env.BASE_URL}abstracts-v${vtag}.json`, { signal: ac.signal })
-      })
-      .then((r) => (r.ok ? r.json() : null))
-      .then((abs: string[] | null) => {
-        if (abs) setAbstracts(abs)
+        // Tier 3 is optional progressive enhancement: failures silently degrade
+        // to metadata-only mode without polluting loadError.
+        fetch(`${import.meta.env.BASE_URL}abstracts-v${vtag}.json`, { signal: ac.signal })
+          .then((r) => (r.ok ? r.json() : null))
+          .then((abs: string[] | null) => {
+            if (abs) setAbstracts(abs)
+          })
+          .catch(() => {})
       })
       .catch((e) => {
         if (e?.name !== "AbortError") setLoadError(true)
@@ -72,6 +76,7 @@ export default function App() {
   }, [query])
 
   useEffect(() => {
+    if (debounced) setHasSearched(true)
     const params = new URLSearchParams(window.location.search)
     if (debounced) params.set("q", debounced)
     else params.delete("q")
@@ -87,11 +92,19 @@ export default function App() {
 
   useEffect(() => setPage(1), [filters])
 
-  // Lazy search index: 0ms CPU on initial open; built only once user actually searches (~40-65ms)
+  // Lazy search index: 0ms CPU on initial open; latched once user searches so
+  // clearing the input never tears down and rebuilds the index.
   const index = useMemo(
-    () => (sessions && debounced ? buildIndex(sessions, abstracts) : null),
-    [sessions, abstracts, Boolean(debounced)]
+    () => (sessions && hasSearched ? buildIndex(sessions, abstracts) : null),
+    [sessions, abstracts, hasSearched]
   )
+  const previewAbstractById = useMemo(() => {
+    const map = new Map<string, string>()
+    for (const s of manifest?.preview ?? []) {
+      if (s.abstract) map.set(s.id, s.abstract)
+    }
+    return map
+  }, [manifest])
   const sessionIndexById = useMemo(() => {
     if (!sessions) return null
     const map = new Map<string, number>()
@@ -175,14 +188,15 @@ export default function App() {
   }, [manifest])
 
   // Resolve abstract text for a visible row (preview rows carry inline abstracts;
-  // full archive rows read from the index-aligned Tier 3 abstracts array)
+  // full archive rows read from Tier 3 abstracts, falling back to manifest.preview
+  // while Tier 3 is still in flight so the initial 50 rows never flash/collapse)
   const abstractFor = (s: Session): string | undefined => {
     if (s.abstract) return s.abstract
     if (abstracts && sessionIndexById) {
       const idx = sessionIndexById.get(s.id)
       if (idx !== undefined) return abstracts[idx] || undefined
     }
-    return undefined
+    return previewAbstractById.get(s.id)
   }
 
   return (
@@ -240,7 +254,7 @@ export default function App() {
             />
           )}
 
-          <main aria-live="polite">
+          <main>
             {loadError && (
               <p className="py-10 text-sm text-muted-foreground">
                 Couldn't load the dataset. Refresh the page, or check the{" "}

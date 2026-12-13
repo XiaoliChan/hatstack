@@ -55,7 +55,7 @@ jobs:
           TYPES: ${{ inputs.types }}
       - name: Tar
         run: |
-          if [ ! -d save ] || [ -z "$(ls -A save)" ]; then
+          if [ ! -d save ] || [ -z "$(find save -type f -print -quit)" ]; then
             echo "No files downloaded"
             exit 1
           fi
