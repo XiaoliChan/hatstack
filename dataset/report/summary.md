@@ -1,23 +1,23 @@
 # Crawl completeness report
 
-- dataset version: 2026-12-13T12:09:19Z
-- total sessions: 16417
-- sessions with slides: 4672
+- dataset version: 2026-12-13T12:12:47Z
+- total sessions: 16787
+- sessions with slides: 5030
 - sessions with whitepaper: 863
 - sessions with tool: 1
-- sessions with abstract: 9215
+- sessions with abstract: 9242
 
 | conference | dataset sessions | ok captures | failed | detail |
 |---|---:|---:|---:|---|
 | blackhat | 3319 | 62 | 15 | [blackhat.md](blackhat.md) |
 | defcon | 2329 | 23 | 2 | [defcon.md](defcon.md) |
 | ccc | 6684 | 123 | 0 | [ccc.md](ccc.md) |
-| offensivecon | 90 | 5 | 0 | [offensivecon.md](offensivecon.md) |
+| offensivecon | 108 | 6 | 0 | [offensivecon.md](offensivecon.md) |
 | usenix | 2284 | 9 | 2 | [usenix.md](usenix.md) |
-| x33fcon | 181 | 9 | 0 | [x33fcon.md](x33fcon.md) |
-| kcon | 79 | 1 | 0 | [kcon.md](kcon.md) |
-| pretalx | 98 | 3 | 0 | [pretalx.md](pretalx.md) |
-| deepsec | 70 | 1 | 0 | [deepsec.md](deepsec.md) |
+| x33fcon | 168 | 9 | 0 | [x33fcon.md](x33fcon.md) |
+| kcon | 76 | 1 | 0 | [kcon.md](kcon.md) |
+| pretalx | 108 | 3 | 0 | [pretalx.md](pretalx.md) |
+| deepsec | 428 | 1 | 0 | [deepsec.md](deepsec.md) |
 | vb | 1267 | 23 | 0 | [vb.md](vb.md) |
 | hitcon | 16 | - | - | [hitcon.md](hitcon.md) |
 

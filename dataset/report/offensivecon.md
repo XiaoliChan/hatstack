@@ -2,6 +2,7 @@
 
 | event | status | kind | sessions | note |
 |---|---|---|---|---|
+| ocon-2026 | ok | records | 17 |  |
 | ocon-2025 | ok | records | 17 |  |
 | ocon-2024 | ok | records | 20 |  |
 | ocon-2023 | ok | records | 18 |  |

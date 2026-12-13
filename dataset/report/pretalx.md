@@ -8,6 +8,6 @@
 | sec-t-2021 | skipped | - | 0 | no schedule json for sec-t-2021 |
 | sec-t-2022 | skipped | - | 0 | no schedule json for sec-t-2022 |
 | sec-t-2023 | skipped | - | 0 | no schedule json for sec-t-2023 |
-| sec-t-2024 | ok | records | 29 |  |
-| sec-t-2025 | ok | records | 37 |  |
-| sec-t-2026 | ok | records | 34 |  |
+| sec-t-2024 | ok | records | 30 |  |
+| sec-t-2025 | ok | records | 43 |  |
+| sec-t-2026 | ok | records | 35 |  |

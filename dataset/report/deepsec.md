@@ -2,4 +2,4 @@
 
 | event | status | kind | sessions | note |
 |---|---|---|---|---|
-| all | ok | records | 70 | t/: 20 entries |
+| all | ok | records | 428 | Talks/Video/: 4 entries |
