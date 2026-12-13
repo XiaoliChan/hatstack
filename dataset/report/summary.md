@@ -1,7 +1,7 @@
 # Crawl completeness report
 
-- dataset version: 2026-12-13T12:23:24Z
-- total sessions: 16852
+- dataset version: 2026-12-13T12:25:26Z
+- total sessions: 16853
 - sessions with slides: 5167
 - sessions with whitepaper: 897
 - sessions with tool: 13
@@ -11,7 +11,7 @@
 |---|---:|---:|---:|---|
 | blackhat | 3400 | 62 | 15 | [blackhat.md](blackhat.md) |
 | defcon | 2329 | 23 | 2 | [defcon.md](defcon.md) |
-| ccc | 6684 | 123 | 0 | [ccc.md](ccc.md) |
+| ccc | 6685 | 123 | 0 | [ccc.md](ccc.md) |
 | offensivecon | 108 | 6 | 0 | [offensivecon.md](offensivecon.md) |
 | usenix | 2284 | 9 | 2 | [usenix.md](usenix.md) |
 | x33fcon | 168 | 9 | 0 | [x33fcon.md](x33fcon.md) |
