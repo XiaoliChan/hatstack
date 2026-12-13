@@ -51,6 +51,7 @@ def save_capture_if_better(
     key: str,
     cap: dict,
     conf_id: str = "blackhat",
+    force: bool = False,
 ) -> dict:
     """Persist cap to disk unless doing so would clobber an existing 'ok' cache
     with a failed, empty, or severely degraded capture (e.g. transient 403/429
@@ -58,7 +59,7 @@ def save_capture_if_better(
     from crawler.dataset import atomic_write_json, build_records
 
     prev = captures.get(key)
-    if prev and prev.get("status") == "ok":
+    if not force and prev and isinstance(prev, dict) and prev.get("status") == "ok":
         if cap.get("status") != "ok":
             print(f"    keeping existing ok cache for {key} (new run returned {cap.get('status')})")
             return prev
@@ -67,7 +68,7 @@ def save_capture_if_better(
         if prev_n > 0 and (new_n == 0 or (prev_n >= 10 and new_n < prev_n * 0.6)):
             print(f"    keeping existing ok cache for {key} (new run regressed {prev_n} -> {new_n} talks)")
             return prev
-        if prev.get("kind") == "json" and cap.get("kind") == "rendered" and new_n <= prev_n:
+        if prev.get("kind") == "json" and cap.get("kind") == "rendered" and prev_n > 0 and new_n <= max(prev_n + 2, prev_n * 1.5):
             print(f"    keeping richer json cache for {key} over rendered fallback ({prev_n} vs {new_n})")
             return prev
     atomic_write_json(cache_dir / f"{key}.json", cap)
@@ -119,7 +120,9 @@ def run_editions(
             traceback.print_exc()
             print(f"    ERROR: {e!r} — continuing")
             cap = {"status": "failed", "meta": {"trace": [f"exception: {e!r}"]}}
-        saved = save_capture_if_better(cache_dir, captures, key, cap, conf_id=conf_id)
+        saved = save_capture_if_better(
+            cache_dir, captures, key, cap, conf_id=conf_id, force=bool(ctx.get("force"))
+        )
         status = saved.get("status")
         if status == "ok":
             print(f"    ok: {len(saved.get('records', []))} {ok_label}")

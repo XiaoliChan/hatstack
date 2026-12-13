@@ -60,22 +60,32 @@ def _speakers_from_block(a, title: str) -> list[dict]:
 
     out: list[dict] = []
     seen: set[str] = set()
-    # Split on ';' / bullets / ' & ' / ' and ' while keeping '(Company)' paired with each speaker
-    for part in re.split(r"[;\u2022\u00b7]|\s+&\s+|\s+and\s+", tail, flags=re.I):
-        company = None
-        m = re.search(r"\(([^)]{2,60})\)", part)
-        if m:
-            company = m.group(1).strip()
-            part = (part[: m.start()] + part[m.end():]).strip(" ,")
-        for chunk in re.split(r",|\s{2,}", part):
-            chunk = _PREFIX_NOISE_RE.sub("", re.sub(r"\s+", " ", chunk)).strip(" .–-|:*")
-            if not (2 < len(chunk) < 45) or re.search(r"\d", chunk):
-                continue
-            low = chunk.lower()
-            if low in _NOISE_LABELS or len(chunk.split()) > 5 or low in seen:
-                continue
-            seen.add(low)
-            out.append({"name": chunk, "company": company, "role": None})
+    # First split on ';' / bullets, then pair each '(Company)' with all preceding
+    # co-speakers so "Alice & Bob (Datadog)" assigns Datadog to both AND
+    # "Alice (Ernst & Young)" never splits the company name on '&'.
+    for seg in re.split(r"[;\u2022\u00b7]", tail):
+        seg = seg.strip()
+        if not seg:
+            continue
+        groups: list[tuple[str, str | None]] = []
+        pos = 0
+        for m in re.finditer(r"\(([^)]{2,60})\)", seg):
+            groups.append((seg[pos : m.start()], m.group(1).strip()))
+            pos = m.end()
+        if pos < len(seg):
+            rest = seg[pos:].strip(" ,&")
+            if rest:
+                groups.append((rest, None))
+        for names_raw, company in groups:
+            for chunk in re.split(r",|\s{2,}|\s+&\s+|\s+and\s+", names_raw, flags=re.I):
+                chunk = _PREFIX_NOISE_RE.sub("", re.sub(r"\s+", " ", chunk)).strip(" .–-|:*&")
+                if not (2 < len(chunk) < 45) or re.search(r"\d", chunk):
+                    continue
+                low = chunk.lower()
+                if low in _NOISE_LABELS or len(chunk.split()) > 5 or low in seen:
+                    continue
+                seen.add(low)
+                out.append({"name": chunk, "company": company, "role": None})
     return out[:6]
 
 
@@ -130,7 +140,7 @@ def collect(ctx: dict) -> dict[str, dict]:
         y for y in range(FIRST_YEAR, last_year + 1)
         if y not in UNAVAILABLE
         and (wanted is None or f"vb-{y}" in wanted or str(y) in wanted)
-        and not (captures.get(f"vb-{y}", {}).get("status") == "ok" and not ctx["refresh"])
+        and not (captures.get(f"vb-{y}", {}).get("status") in ("ok", "skipped") and not ctx["refresh"])
     ]
     if ctx["limit"]:
         todo = todo[: ctx["limit"]]
@@ -140,41 +150,52 @@ def collect(ctx: dict) -> dict[str, dict]:
         return captures
 
     from playwright.sync_api import sync_playwright
+    from crawler.net import UA
 
     with sync_playwright() as pw:
-        for i, year in enumerate(todo):
-            key = f"vb-{year}"
-            url = f"{BASE}/vb{year}/programme/"
-            trace: list[str] = []
-            browser = None
+        browser = pw.chromium.launch(args=["--no-sandbox"])
+        try:
+            for i, year in enumerate(todo):
+                key = f"vb-{year}"
+                url = f"{BASE}/vb{year}/programme/"
+                trace: list[str] = []
+                bctx = None
+                try:
+                    bctx = browser.new_context(user_agent=UA)
+                    page = bctx.new_page()
+                    ok = clear_challenge(page, url, log=lambda s: trace.append(s))
+                    title = page.title()
+                    trace.append(f"title='{title}'")
+                    html = page.content() if ok else ""
+                    recs = parse_programme(year, html) if html else []
+                    trace.append(f"programme {len(html)}B -> {len(recs)} talks")
+                    cap = {
+                        "status": "ok" if recs else "failed",
+                        "kind": "records",
+                        "records": recs,
+                        "meta": {"source": url, "url": url, "kind": "records",
+                                 "title": title, "trace": trace},
+                    }
+                except Exception as e:
+                    trace.append(f"exception: {e!r}")
+                    cap = {"status": "failed", "kind": "records", "records": [],
+                           "meta": {"source": url, "url": url, "trace": trace}}
+                finally:
+                    if bctx:
+                        try:
+                            bctx.close()
+                        except Exception:
+                            pass
+                saved = save_capture_if_better(
+                    cache_dir, captures, key, cap, conf_id=ID, force=bool(ctx.get("force"))
+                )
+                print(f"    [{i + 1}/{len(todo)}] {key}: "
+                      f"{'ok' if saved['status'] == 'ok' else 'FAILED'} ({len(saved.get('records', []))} talks)")
+                if i + 1 < len(todo):
+                    time.sleep(20 + (year % 10))  # stay under Cloudflare's radar
+        finally:
             try:
-                browser, _ctx, page = new_page(pw)
-                ok = clear_challenge(page, url, log=lambda s: trace.append(s))
-                title = page.title()
-                trace.append(f"title='{title}'")
-                html = page.content() if ok else ""
-                recs = parse_programme(year, html) if html else []
-                trace.append(f"programme {len(html)}B -> {len(recs)} talks")
-                cap = {
-                    "status": "ok" if recs else "failed",
-                    "kind": "records",
-                    "records": recs,
-                    "meta": {"source": url, "url": url, "kind": "records",
-                             "title": title, "trace": trace},
-                }
-            except Exception as e:
-                trace.append(f"exception: {e!r}")
-                cap = {"status": "failed", "kind": "records", "records": [],
-                       "meta": {"source": url, "url": url, "trace": trace}}
-            finally:
-                if browser:
-                    try:
-                        browser.close()
-                    except Exception:
-                        pass
-            saved = save_capture_if_better(cache_dir, captures, key, cap)
-            print(f"    [{i + 1}/{len(todo)}] {key}: "
-                  f"{'ok' if saved['status'] == 'ok' else 'FAILED'} ({len(saved.get('records', []))} talks)")
-            if i + 1 < len(todo):
-                time.sleep(20 + (year % 10))  # stay under Cloudflare's radar
+                browser.close()
+            except Exception:
+                pass
     return captures

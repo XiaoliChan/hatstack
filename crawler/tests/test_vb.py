@@ -38,3 +38,21 @@ def test_vb_multiline_title_and_presentation_prefix():
     assert len(recs) == 1
     assert [s["name"] for s in recs[0]["speakers"]] == ["Alice Smith", "Bob Jones"]
     assert recs[0]["source_url"] == "https://www.virusbulletin.com/conference/vb2024/abstracts/multiline-talk/"
+
+
+def test_vb_company_with_ampersand_and_shared_company():
+    html = """<html><body><ul>
+    <li><a href="/conference/vb2024/abstracts/ey-talk/">Cloud Forensics at Scale</a>
+      Alice Smith (Ernst &amp; Young)
+    </li>
+    <li><a href="/conference/vb2024/abstracts/dd-talk/">Container Runtime Evasion</a>
+      Christophe Tafani-Dereeper &amp; Julien Doutre (Datadog)
+    </li>
+    </ul></body></html>"""
+    recs = parse_programme(2024, html)
+    assert len(recs) == 2
+    assert recs[0]["speakers"] == [{"name": "Alice Smith", "company": "Ernst & Young", "role": None}]
+    assert recs[1]["speakers"] == [
+        {"name": "Christophe Tafani-Dereeper", "company": "Datadog", "role": None},
+        {"name": "Julien Doutre", "company": "Datadog", "role": None},
+    ]

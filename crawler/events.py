@@ -29,15 +29,15 @@ def normalize_region(tok: str) -> str | None:
 
 _PATTERNS = [
     # /archive/<region>/<year>/briefings/schedule/  (JSON era)
-    (re.compile(r"/archive/(usa|europe|asia)/(\d{4})/briefings/schedule/?", re.I), "json"),
+    (re.compile(r"/archive/(usa|europe|asia)/(\d{4})/briefings/schedule(?:/(?:index\.html)?)?$", re.I), "json"),
     # /<rgn>-<yy>/briefings/schedule/  (JSON era microsites: us-18, us-26, ...)
-    (re.compile(r"/(us|eu|asia)-(\d{2})/briefings/schedule/?", re.I), "json"),
+    (re.compile(r"/(us|eu|asia)-(\d{2})/briefings/schedule(?:/(?:index\.html)?)?$", re.I), "json"),
     # /<rgn>-<yy>/briefings.html or archives.html  (legacy)
     (re.compile(r"/(us|eu|asia)-(\d{2})/(?:briefings|archives)\.html$", re.I), "legacy"),
     # pre-2013: /bh-usa-97/ /bh-us-10/ /bh-eu-08/ /bh-asia-04/ /bh-japan-06/ etc.
-    (re.compile(r"/bh-(usa|us|eu|europa|europe|asia|japan)-(\d{2,4})(?:/|$)", re.I), "legacy"),
+    (re.compile(r"/bh-(usa|us|eu|europa|europe|asia|japan)-(\d{2,4})/(?:(?:index|briefings|archives|[^/]*schedule[^/]*)\.html)?$", re.I), "legacy"),
     # /archive/europe/<year>/ static pages
-    (re.compile(r"/archive/europe/(\d{4})(?:/|$)", re.I), "legacy"),
+    (re.compile(r"/archive/europe/(\d{4})/(?:(?:index|briefings|archives)\.html)?$", re.I), "legacy"),
 ]
 
 
@@ -51,7 +51,8 @@ def _year_from_token(tok: str) -> int | None:
         return 2000 + n
     if 97 <= n <= 99:
         return 1900 + n
-    if 1997 <= n <= 2012:
+    max_year = datetime.now(timezone.utc).year + 1
+    if 1997 <= n <= max_year:
         return n
     return None
 
@@ -60,10 +61,12 @@ def parse_inventory(html: str) -> dict[str, dict]:
     """archives.html -> {event_key: {'region','year','urls':[...], 'kinds':{url:kind}}}."""
     soup = BeautifulSoup(html, "lxml")
     events: dict[str, dict] = {}
+    max_year = datetime.now(timezone.utc).year + 1
     for a in soup.find_all("a", href=True):
         url = urljoin(ARCHIVES_BASE, a["href"]).split("#")[0]
         parsed = urlparse(url)
-        if not parsed.netloc.lower().endswith("blackhat.com"):
+        host = (parsed.hostname or "").lower()
+        if not (host == "blackhat.com" or host.endswith(".blackhat.com")):
             continue
         path = parsed.path
         for rx, kind in _PATTERNS:
@@ -76,7 +79,7 @@ def parse_inventory(html: str) -> dict[str, dict]:
                 region, year = normalize_region(m.group(1)), _year_from_token(m.group(2))
             else:  # /archive/europe/<year>/ pattern has region embedded
                 region, year = "eu", int(m.group(1))
-            if not region or not year or year < 1997:
+            if not region or not year or year < 1997 or year > max_year:
                 continue
             key = f"{region}-{year}"
             ev = events.setdefault(
@@ -175,6 +178,9 @@ def fallback_events() -> dict[str, dict]:
         ("us", 1997, "https://www.blackhat.com/bh-usa-97/"),
         ("us", 1998, "https://www.blackhat.com/bh-usa-98/"),
         ("us", 1999, "https://www.blackhat.com/bh-usa-99/"),
+        ("us", 2000, "https://www.blackhat.com/bh-usa-00/"),
+        ("us", 2001, "https://www.blackhat.com/bh-usa-01/"),
+        ("us", 2002, "https://www.blackhat.com/bh-usa-02/"),
         ("us", 2008, "https://www.blackhat.com/bh-usa-08/"),
         ("us", 2009, "https://www.blackhat.com/bh-usa-09/"),
         ("us", 2010, "https://www.blackhat.com/bh-us-10/"),

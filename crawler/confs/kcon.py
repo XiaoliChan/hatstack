@@ -17,8 +17,9 @@ DESCRIPTION = "Knownsec's KCon hacker conference in China, since 2012."
 HISTORY = "https://kcon.knownsec.com/history.html"
 _TIME_RE = re.compile(r"^(?:\d{1,2}:\d{2}|\d{1,2}/\d{1,2}\b)")
 _NOISE_SUBSTRS = (
-    "茶歇", "抽奖", "开幕", "颁奖", "授奖", "午休", "致辞", "巡展",
+    "茶歇", "抽奖", "开幕", "颁奖", "授奖", "午休", "致辞", "巡展", "开场辞",
     "支持媒体", "技术社区支持", "扫一扫", "星链计划", "大会历经", "KCon动态",
+    "联合购票", "大众评选", "迎来了第", "为核心主题", "购票", "议程",
 )
 
 
@@ -26,7 +27,7 @@ def parse_year_page(html: str, year: int) -> list[dict]:
     soup = BeautifulSoup(html, "lxml")
     records = []
     seen_ids: set[str] = set()
-    for el in soup.select(".title, .item .name, h3"):
+    for el in soup.select(".title, h3"):
         text = el.get_text(" ", strip=True)
         if not text or _TIME_RE.match(text) or len(text) < 6:
             continue
@@ -36,9 +37,9 @@ def parse_year_page(html: str, year: int) -> list[dict]:
         if "·" in text:
             left, _, right = text.rpartition("·")
             # Only treat trailing '·' segment as speaker names when it is short
-            # and free of sentence punctuation (avoids splitting prose titles).
+            # and free of sentence punctuation (allows parenthesized handles).
             right_clean = right.strip()
-            if left.strip() and 1 <= len(right_clean) <= 40 and not re.search(r"[。！？!?“”\"（）()]", right_clean):
+            if left.strip() and 1 <= len(right_clean) <= 45 and not re.search(r"[。！？!?“”\"]", right_clean):
                 title, speaker = left.strip(), right_clean
         if not title or len(title) < 4 or _TIME_RE.match(title):
             continue
@@ -54,7 +55,7 @@ def parse_year_page(html: str, year: int) -> list[dict]:
                 "speakers": (
                     [{"name": s.strip(), "company": None, "role": None}
                      for s in re.split(r"[、,，]", speaker)
-                     if 1 <= len(s.strip()) <= 20 and s.strip().lower() != "nan"]
+                     if 1 <= len(s.strip()) <= 30]
                 )[:4],
                 "abstract": "",
                 "track": None,
@@ -77,16 +78,18 @@ def collect(ctx: dict) -> dict[str, dict]:
     code, html = curl_get_retry(HISTORY, timeout=30)
     if code != 200:
         cap = {"status": "failed", "meta": {"trace": [f"history.html HTTP {code}"]}}
-        save_capture_if_better(cache_dir, captures, "all", cap)
+        save_capture_if_better(cache_dir, captures, "all", cap, conf_id=ID, force=bool(ctx.get("force")))
         return captures
     years = sorted({int(y) for y in re.findall(r'href="kcon(\d{4})\.html"', html)}, reverse=True)
     wanted = set(ctx["events"]) if ctx["events"] else None
+    partial = bool(wanted or ctx["limit"])
     if wanted:
         years = [y for y in years if str(y) in wanted or f"kcon-{y}" in wanted]
     if ctx["limit"]:
         years = years[: ctx["limit"]]
     print(f"    history.html: editions {years}")
 
+    fetched_years: set[int] = set()
     all_records = []
     for year in years:
         code, yhtml = curl_get_retry(f"https://kcon.knownsec.com/kcon{year}.html", timeout=30)
@@ -95,7 +98,15 @@ def collect(ctx: dict) -> dict[str, dict]:
             continue
         recs = parse_year_page(yhtml, year)
         print(f"    kcon{year}: {len(recs)} talks")
+        fetched_years.add(year)
         all_records.extend(recs)
+
+    # When refreshing a subset of years (--events / --limit), preserve cached
+    # records from unselected years so all.json never drops untouched editions.
+    if partial and "all" in captures and captures["all"].get("status") == "ok":
+        prior_recs = captures["all"].get("records") or []
+        kept = [r for r in prior_recs if r.get("event", {}).get("year") not in fetched_years]
+        all_records = all_records + kept
 
     cap = {
         "status": "ok" if all_records else "failed",
@@ -104,6 +115,8 @@ def collect(ctx: dict) -> dict[str, dict]:
         "meta": {"source": URL, "url": URL, "title": "KCon",
                  "trace": [f"{len(years)} editions, {len(all_records)} talks total"]},
     }
-    saved = save_capture_if_better(cache_dir, captures, "all", cap)
+    saved = save_capture_if_better(
+        cache_dir, captures, "all", cap, conf_id=ID, force=bool(ctx.get("force"))
+    )
     print(f"    KCon total: {len(saved.get('records', []))} talks")
     return captures

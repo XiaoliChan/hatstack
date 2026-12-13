@@ -6,6 +6,7 @@ and a people line ("Name and Name, Affiliation; ...").
 from __future__ import annotations
 
 import re
+from datetime import datetime, timezone
 from urllib.parse import urljoin
 
 from bs4 import BeautifulSoup
@@ -19,29 +20,43 @@ SHORT_NAME = "USENIX"
 DESCRIPTION = "USENIX Security Symposium - top-tier academic security research, since 1994."
 URL = "https://www.usenix.org/conference/byname/153"
 BASE = "https://www.usenix.org"
-YEARS = [2026, 2025, 2024, 2023, 2022, 2021, 2020, 2019, 2018, 2017, 2016, 2015]
+YEARS = list(range(datetime.now(timezone.utc).year, 2016, -1))
 
-# Institution/affiliation/location markers (multi-language, case-insensitive).
+# Case-sensitive institutional acronyms (avoids matching real speaker names
+# like "Harshini Sri Ramulu", "Kit Murdock", or "Tu Le").
+_ORG_ACRONYM_RE = re.compile(
+    r"\b(?:KIT|SRI|UC|UCLA|UCSD|UCSB|UCI|NYU|MIT|CMU|ETH|EPFL|IBM|CNRS|INRIA|LORIA"
+    r"|LIMOS|ANSSI|CEA|INP|ISEP|KAIST|CISPA|RWTH|NIST|NSA|DARPA|TU\s+[A-Z]\w*|KU\s+[A-Z]\w*)\b"
+)
+
+# Case-insensitive full institutional/location markers (no short person-name collisions).
 _ORG_HINT_RE = re.compile(
     r"(?i)\d|universit|institut|laborator|center|centre|college|school|academy|akademie"
-    r"|ministry|department|faculty|research|group|systems|security|technologies|tech\b"
-    r"|\b(?:lab|inc|corp|ltd|llc|gmbh|univ|cnrs|inria|loria|limos|anssi|cea|inp|epfl|eth"
-    r"|mines|isep|mit|kaist|cmu|uc|ucla|ucsd|ucsb|uci|nyu|ibm|google|meta|microsoft|amazon"
-    r"|apple|cloudflare|cisco|intel|nvidia|huawei|baidu|tencent|alibaba|ant|bytedance"
+    r"|ministry|department|faculty|research|group|systems|security|technologies|technion"
+    r"|\b(?:georgia|virginia|cornell|cal|texas)\s*tech\b"
+    r"|\b(?:labs?|inc|corp|ltd|llc|gmbh|univ|inria|mines|google|meta|microsoft|amazon"
+    r"|apple|cloudflare|cisco|intel|nvidia|huawei|baidu|tencent|alibaba|ant\s+group|bytedance"
     r"|berkeley|stanford|purdue|princeton|cornell|harvard|oxford|cambridge|tsinghua|peking"
-    r"|zhejiang|fudan|caltech|irvine|beijing|shanghai|shenzhen|munich|zurich|paris|london"
-    r"|tu\s+\w+|ku\s+\w+|rwth|kit|cispa|sri|nist|nsa|darpa"
+    r"|zhejiang|fudan|caltech|irvine|san\s+diego|riverside|santa\s+barbara"
+    r"|imec(?:-[a-z]+)?|distrinet|beijing|shanghai|shenzhen|munich|zurich"
     r"|china|usa|uk|germany|france|switzerland|japan|korea|singapore|canada|australia"
-    r"|israel|netherlands|italy|spain|sweden|austria|belgium|poland|india|taiwan"
+    r"|netherlands|italy|spain|sweden|austria|belgium|poland|india|taiwan"
     r"|independent\s+researcher)\b"
 )
 
 
+def _is_affiliation(seg: str, allow_acronym: bool) -> bool:
+    if _ORG_HINT_RE.search(seg) or _ORG_ACRONYM_RE.search(seg):
+        return True
+    if allow_acronym and re.fullmatch(r"[A-Z]{2,8}(?:\s+[A-Z]{2,8})?", seg):
+        return True
+    return False
+
+
 def parse_people(text: str) -> list[dict]:
     """"Cassidy Gibson and Daniel Olszewski, University of Florida; Name, MIT"
-    -> [{name, company}, ...]. Segments matching org/location markers or
-    all-caps acronyms become affiliations rather than speaker names, while
-    preserving authors that follow an affiliation within the same ';' block."""
+    -> [{name, company}, ...]. Splits 'and' before affiliation checks when a
+    trailing author follows an org inside the same ';' block."""
     speakers = []
     for block in re.split(r"[;·]", text):
         block = block.strip(" ,;")
@@ -50,10 +65,18 @@ def parse_people(text: str) -> list[dict]:
         segments = [s.strip() for s in block.split(",") if s.strip()]
         names: list[str] = []
         affil = None
-        for seg in segments:
-            is_acronym = bool(re.fullmatch(r"[A-Z]{2,8}(?:\s+[A-Z]{2,8})?", seg))
-            if _ORG_HINT_RE.search(seg) or is_acronym:
-                if affil is None:
+        for idx, seg in enumerate(segments):
+            if _is_affiliation(seg, allow_acronym=idx > 0 or len(segments) > 1):
+                # Handle "France and Marie Martin" where an author trails a country/org via 'and'
+                and_parts = re.split(r"\s+and\s+", seg)
+                if len(and_parts) > 1 and not _is_affiliation(and_parts[-1], allow_acronym=False):
+                    lead = " and ".join(and_parts[:-1]).strip()
+                    if affil is None and lead:
+                        affil = lead
+                    tail_name = and_parts[-1].strip(" .")
+                    if 2 <= len(tail_name) < 60:
+                        names.append(tail_name)
+                elif affil is None:
                     affil = seg
                 continue
             for name in re.split(r"\s+and\s+", seg):

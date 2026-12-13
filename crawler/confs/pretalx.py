@@ -7,6 +7,7 @@ with days -> rooms -> talks: title, persons, abstract, attachments, and links[].
 from __future__ import annotations
 
 import json
+from datetime import datetime, timezone
 
 from crawler.confs import run_editions
 from crawler.net import curl_get_retry, slugify
@@ -23,7 +24,7 @@ INSTANCES: dict[str, dict] = {
         "url": "https://event.sec-t.org",
         "region": "eu",
         "label": "SEC-T",
-        "editions": [(f"sec-t-{y}", y) for y in range(2026, 2017, -1)],
+        "editions": [(f"sec-t-{y}", y) for y in range(datetime.now(timezone.utc).year, 2017, -1)],
     },
 }
 
@@ -76,11 +77,16 @@ def parse_schedule_json(instance: str, conf: dict, slug: str, year: int, data: d
         rec = t.get("recording")
         vurl = rec.get("url") if isinstance(rec, dict) else None
 
-        rid = f"{instance}{str(year)[2:]}-{slugify(title)}"
+        base_rid = f"{instance}{str(year)[2:]}-{slugify(title)}"
+        rid = base_rid
         if rid in seen_ids:
             # Disambiguate multi-day workshops / colliding titles via native code/id
             extra = t.get("code") or t.get("id") or str(i)
-            rid = f"{rid}-{slugify(str(extra), max_len=16)}"
+            rid = f"{base_rid}-{slugify(str(extra), max_len=16)}"
+            seq = 2
+            while rid in seen_ids:
+                rid = f"{base_rid}-{seq}"
+                seq += 1
         seen_ids.add(rid)
 
         speakers = []

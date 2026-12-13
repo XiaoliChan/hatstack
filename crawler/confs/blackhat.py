@@ -15,7 +15,7 @@ NAME = "Black Hat"
 DESCRIPTION = "Information security conference series with US, Europe and Asia editions, running since 1997."
 URL = "https://www.blackhat.com/"
 NEEDS_BROWSER = True
-WAYBACK_MAX_YEAR = 2025  # <=2025: wayback only (no Cloudflare); >=2026: live
+WAYBACK_MAX_YEAR = datetime.now(timezone.utc).year - 1  # historical: wayback; current year: live
 
 
 def _prepare_inventory(inventory: dict[str, dict]) -> dict[str, dict]:
@@ -95,13 +95,18 @@ def collect(ctx: dict) -> dict[str, dict]:
                     "kinds": {u: "json" if u.endswith("schedule/index.html") else "legacy"
                               for u in cands},
                 }
-    for key, urls in _EXTRA_2026.items():
+    # Floating region URLs (/europe/, /usa/) always point to the CURRENT year;
+    # only inject them for cur_year so 2027 rollover never poisons 2026 caches.
+    extra_cur = _EXTRA_2026 if cur_year == 2026 else {}
+    for key, urls in extra_cur.items():
         if key in inventory:
             for u in urls:
                 if u not in inventory[key]["urls"]:
                     inventory[key]["urls"].insert(0, u)
                     inventory[key]["kinds"][u] = "json"
 
+    wb_max_year = cur_year - 1
+    force = bool(ctx.get("force"))
     wanted = set(ctx["events"]) if ctx["events"] else None
     todo = []
     for key in sorted(inventory, key=lambda k: (-int(k.split("-")[1]), k)):
@@ -114,8 +119,8 @@ def collect(ctx: dict) -> dict[str, dict]:
         todo.append((key, inventory[key]))
     if ctx["limit"]:
         todo = todo[: ctx["limit"]]
-    wb_todo = [(k, e) for k, e in todo if e["year"] <= WAYBACK_MAX_YEAR]
-    live_todo = [(k, e) for k, e in todo if e["year"] > WAYBACK_MAX_YEAR]
+    wb_todo = [(k, e) for k, e in todo if e["year"] <= wb_max_year]
+    live_todo = [(k, e) for k, e in todo if e["year"] > wb_max_year]
     print(f"[blackhat] to crawl: {len(todo)} (wayback {len(wb_todo)}, live {len(live_todo)}, "
           f"cached ok {sum(1 for c in captures.values() if c.get('status') == 'ok')})")
 
@@ -124,15 +129,16 @@ def collect(ctx: dict) -> dict[str, dict]:
         print(f"[{i + 1}/{len(wb_todo)}] blackhat/{key} (wayback)")
         try:
             cap = wayback_event(event)
-            if cap.get("status") == "ok":
-                save_capture_if_better(cache_dir, captures, key, cap)
-                print(f"    ok: {cap['kind']} ({len(ds_mod.build_records(key, cap))} records, "
-                      f"{cap.get('meta', {}).get('title')})")
+            parsed_n = len(ds_mod.build_records(key, cap, conference=ID)) if cap.get("status") == "ok" else 0
+            if cap.get("status") == "ok" and parsed_n > 0:
+                saved = save_capture_if_better(cache_dir, captures, key, cap, conf_id=ID, force=force)
+                print(f"    ok: {saved.get('kind')} ({len(ds_mod.build_records(key, saved, conference=ID))} records, "
+                      f"{saved.get('meta', {}).get('title')})")
             else:
-                # Defer writing failed cache until after live fallback so a
-                # wayback miss during --refresh never clobbers an ok cache.
+                # Defer writing failed/empty cache until after live fallback so a
+                # wayback miss or 0-briefing snapshot never clobbers an ok cache.
                 wb_missing.append((key, event))
-                print("    no wayback capture -> live fallback")
+                print("    no usable wayback capture -> live fallback")
         except Exception as e:
             traceback.print_exc()
             print(f"    ERROR on {key}: {e!r} — continuing")
@@ -174,13 +180,14 @@ def collect(ctx: dict) -> dict[str, dict]:
                             "meta": {"source": "live", "url": _US13_DAYS[0], "kind": "records",
                                      "title": "us-13 schedule days", "trace": trace13},
                         }
-                        save_capture_if_better(cache_dir, captures, "us-2013", cap13)
+                        save_capture_if_better(cache_dir, captures, "us-2013", cap13, conf_id=ID, force=force)
                         print(f"    ok: us-2013 records ({len(uniq13)})")
                     else:
                         save_capture_if_better(
                             cache_dir, captures, "us-2013",
                             {"status": "failed", "region": "us", "year": 2013,
                              "meta": {"source": "live", "trace": trace13}},
+                            conf_id=ID, force=force,
                         )
                         print("    us-2013: no records from day pages")
                 except Exception as e:
@@ -193,10 +200,10 @@ def collect(ctx: dict) -> dict[str, dict]:
             for i, (key, event) in enumerate(live_todo):
                 print(f"[{i + 1}/{len(live_todo)}] blackhat/{key} (live) -> {event['urls'][0]}")
                 try:
-                    cap = crawl_event(pw, event, attempts=6 if key in _EXTRA_2026 else 3)
-                    saved = save_capture_if_better(cache_dir, captures, key, cap)
+                    cap = crawl_event(pw, event, attempts=6 if key in extra_cur else 3)
+                    saved = save_capture_if_better(cache_dir, captures, key, cap, conf_id=ID, force=force)
                     if saved.get("status") == "ok":
-                        print(f"    ok: {saved['kind']} ({len(ds_mod.build_records(key, saved))} records)")
+                        print(f"    ok: {saved['kind']} ({len(ds_mod.build_records(key, saved, conference=ID))} records)")
                     else:
                         print("    FAILED")
                 except Exception as e:
@@ -206,6 +213,7 @@ def collect(ctx: dict) -> dict[str, dict]:
                         cache_dir, captures, key,
                         {"status": "failed", "region": event["region"], "year": event["year"],
                          "meta": {"trace": [f"exception: {e!r}"]}},
+                        conf_id=ID, force=force,
                     )
                 if i < len(live_todo) - 1:
                     pace()

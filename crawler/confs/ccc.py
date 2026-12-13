@@ -105,11 +105,16 @@ def parse_conference_events(acronym: str, events: list[dict]) -> list[dict]:
         subtitle = strip_html(e.get("subtitle"))
         if subtitle:
             title = f"{title} - {subtitle}"
-        rid = f"ccc-{slugify(acronym)}-{slugify(title)}"
+        base_rid = f"ccc-{slugify(acronym)}-{slugify(title)}"
+        rid = base_rid
         if rid in seen_ids:
             # Disambiguate recurring titles (e.g. multiple Lightning Talks) via API slug/guid
             extra = e.get("slug") or e.get("guid") or str(i)
-            rid = f"{rid}-{slugify(str(extra), max_len=16)}"
+            rid = f"{base_rid}-{slugify(str(extra), max_len=16)}"
+            seq = 2
+            while rid in seen_ids:
+                rid = f"{base_rid}-{seq}"
+                seq += 1
         seen_ids.add(rid)
         records.append(
             {

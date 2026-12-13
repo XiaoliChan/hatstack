@@ -13,15 +13,30 @@ import time
 
 from .net import UA
 
-CHALLENGE_MARKERS = ("just a moment", "attention required", "access denied")
-_BH_YEAR_RE = re.compile(r"Black\s+Hat\s+(?:USA|Europe|Asia)\s+(20\d{2})", re.I)
+CHALLENGE_MARKERS = (
+    "just a moment", "attention required", "access denied",
+    "403", "forbidden", "blocked", "cloudflare",
+    "verify you are human", "checking your browser",
+)
+_BH_TITLE_RE = re.compile(r"Black\s+Hat(?:\s+(USA|Europe|Asia|MEA|Japan))?\s+((?:19|20)\d{2})", re.I)
+_TITLE_REGION_MAP = {"usa": "us", "europe": "eu", "asia": "asia", "japan": "asia", "mea": "mea"}
 
 
-def _title_matches_year(title: str, expected_year: int) -> bool:
-    """Reject pages whose Black Hat title explicitly names a DIFFERENT year
-    (e.g. /eu-25/ redirecting to 'Black Hat Europe 2026 | Briefings Schedule')."""
-    years = {int(y) for y in _BH_YEAR_RE.findall(title or "")}
-    return not years or expected_year in years
+def _title_matches_year(title: str, expected_year: int, expected_region: str | None = None) -> bool:
+    """Reject pages whose Black Hat title explicitly names a DIFFERENT year or
+    different region (e.g. /eu-25/ redirecting to 'Black Hat Europe 2026' or
+    'Black Hat USA 2025')."""
+    matches = _BH_TITLE_RE.findall(title or "")
+    if not matches:
+        return True
+    years = {int(y) for _, y in matches}
+    if expected_year not in years:
+        return False
+    if expected_region:
+        regions = {_TITLE_REGION_MAP[r.lower()] for r, _ in matches if r}
+        if regions and expected_region not in regions:
+            return False
+    return True
 
 
 def _is_challenge(title: str) -> bool:
@@ -36,6 +51,14 @@ def _safe_title(page) -> str:
         return ""
 
 
+def _wait(page, seconds: float) -> None:
+    """Wait while pumping Playwright's event loop when page is active."""
+    try:
+        page.wait_for_timeout(int(seconds * 1000))
+    except Exception:
+        time.sleep(seconds)
+
+
 def clear_challenge(page, url: str, tries: int = 4, settle: int = 8, log=None, on_goto=None) -> bool:
     """goto + retry until the page is not a Cloudflare interstitial. Fast-fails on HTTP >= 400."""
     for i in range(tries):
@@ -46,33 +69,37 @@ def clear_challenge(page, url: str, tries: int = 4, settle: int = 8, log=None, o
         except Exception as e:
             if log:
                 log(f"try {i}: goto error {e!r}")
-            time.sleep(12)
+            if i + 1 < tries:
+                _wait(page, 12)
             continue
         if resp is None:
             if log:
                 log(f"try {i}: no response")
-            time.sleep(12)
+            if i + 1 < tries:
+                _wait(page, 12)
             continue
         status = resp.status
         if status >= 400 and status not in (403, 429, 503):
             if log:
                 log(f"try {i}: HTTP {status}, not retryable")
             return False  # 404 and friends: no point retrying
-        time.sleep(settle)
+        _wait(page, settle)
         title = _safe_title(page)
         if status < 400 and not _is_challenge(title):
             return True
         if status in (403, 429, 503) and title and not _is_challenge(title):
             # Cloudflare JS challenge often transitions 403 -> real page during settle;
-            # verify the body actually loaded rather than a plain 403 error page.
+            # verify the page actually rendered Black Hat schedule/briefings content.
             try:
-                if len(page.content()) > 10000:
+                content = page.content()
+                if len(content) > 10000 and ("black hat" in title.lower() or "cal_content" in content or ".pdf" in content.lower()):
                     return True
             except Exception:
                 pass
         if log:
             log(f"try {i}: HTTP {status}, challenge title={title!r}")
-        time.sleep(12)
+        if i + 1 < tries:
+            _wait(page, 12)
     return False
 
 
@@ -112,8 +139,8 @@ def crawl_event(pw, event: dict, attempts: int = 3) -> dict:
                         try:
                             if "sessions.json" in resp.url and resp.status == 200:
                                 captured.append((resp.url, resp.body()))
-                        except Exception:
-                            pass
+                        except Exception as e:
+                            say(f"xhr body read error: {e!r}")
                     page.on("response", on_response)
                 try:
                     ok = clear_challenge(page, url, log=say, on_goto=captured.clear)
@@ -133,9 +160,11 @@ def crawl_event(pw, event: dict, attempts: int = 3) -> dict:
                             pass
                 if result:
                     result.setdefault("meta", {})
-                    result["meta"].update(
+                    meta = result["meta"]
+                    meta.setdefault("title", _safe_title(page))
+                    meta.update(
                         {"attempt": attempt, "url": url, "kind": result.get("kind", kind),
-                         "title": _safe_title(page), "trace": trace}
+                         "trace": trace}
                     )
                     return result
         except Exception as e:
@@ -162,19 +191,25 @@ def _capture_json(
     log=None,
 ) -> dict | None:
     if not captured:
-        time.sleep(12)  # give slow page JS extra time to fetch sessions.json
+        _wait(page, 12)  # give slow page JS extra time to fetch sessions.json
+    yy = str(expected_year)[2:]
     # direct navigation to a .json URL renders the raw JSON as body text
     # (title empty) — that IS the data; parse it instead of waiting for XHR
     if url.lower().endswith(".json"):
         try:
-            body = page.evaluate("document.body ? document.body.innerText : ''")
-            data = json.loads(body) if body else None
-            if isinstance(data, dict) and data.get("sessions"):
+            final_url = getattr(page, "url", "") or url
+            if f"/{expected_year}/" not in final_url and f"-{yy}/" not in final_url:
                 if log:
-                    log(f"direct JSON body: {len(data.get('sessions') or {})} sessions")
-                return {"status": "ok", "kind": "json", "region": region,
-                        "year": expected_year, "data": data,
-                        "rendered_li": 0, "captured_url": url}
+                    log(f"direct JSON redirected to wrong year: {final_url}")
+            else:
+                body = page.evaluate("document.body ? document.body.innerText : ''")
+                data = json.loads(body) if body else None
+                if isinstance(data, dict) and data.get("sessions"):
+                    if log:
+                        log(f"direct JSON body: {len(data.get('sessions') or {})} sessions")
+                    return {"status": "ok", "kind": "json", "region": region,
+                            "year": expected_year, "data": data,
+                            "rendered_li": 0, "captured_url": final_url}
         except Exception as e:
             if log:
                 log(f"direct JSON parse failed: {e!r}")
@@ -189,9 +224,13 @@ def _capture_json(
             data = json.loads(resp_body)
         except Exception:
             continue
-        # year validation: guard against microsite redirects to the
+        # year + region validation: guard against microsite redirects to the
         # current-year event (e.g. /eu-24/ -> Europe 2026)
-        year_ok = f"/{expected_year}/" in resp_url or str(expected_year) in title
+        year_ok = (
+            f"/{expected_year}/" in resp_url
+            or f"-{yy}/" in resp_url
+            or (str(expected_year) in title and _title_matches_year(title, expected_year, region))
+        )
         if not year_ok and log:
             log(f"year validation failed (want {expected_year})")
         if year_ok and data:
@@ -203,6 +242,7 @@ def _capture_json(
                 "data": data,
                 "rendered_li": rendered,
                 "captured_url": resp_url,
+                "meta": {"title": title},
             }
     # some years don't fetch sessions.json via XHR but the page still renders
     # the schedule from inline data — harvest the rendered DOM instead.
@@ -215,13 +255,14 @@ def _capture_json(
         rendered = max(rendered, page.locator("ul#cal_content_Day li").count())
         if rendered > 0 or itemprop_links >= 3:
             break
-        time.sleep(5)
+        _wait(page, 5)
     if rendered > 0 or itemprop_links >= 3:
-        # Guard against microsite redirects to the current year's schedule
-        # (this previously saved Black Hat Europe 2026 into eu-2025.json!)
-        if not _title_matches_year(title, expected_year):
+        # Re-read title AFTER polling and BEFORE harvest_detail_modals mutates
+        # location.hash (which replaces document.title with the last talk's title).
+        page_title = _safe_title(page) or title
+        if not _title_matches_year(page_title, expected_year, region):
             if log:
-                log(f"rendered DOM year mismatch (want {expected_year}, title={title[-80:]!r})")
+                log(f"rendered DOM year/region mismatch (want {region}-{expected_year}, title={page_title[-80:]!r})")
             return None
         details_html = harvest_detail_modals(page, log=log)
         html = page.content()
@@ -237,6 +278,7 @@ def _capture_json(
             "html": html,
             "rendered_li": rendered,
             "year": expected_year,
+            "meta": {"title": page_title},
         }
     return None
 
@@ -267,8 +309,11 @@ def harvest_detail_modals(page, log=None) -> str:
       const el = document.querySelector('#session_desc_' + did);
       return el ? el.outerHTML : '';
     }"""
+    consecutive_misses = 0
     for l in links:
-        did, anchor = l["did"], l["href"]
+        did, anchor = str(l["did"]), l["href"]
+        if not re.fullmatch(r"\d+", did):
+            continue
         try:
             page.evaluate("h => { location.hash = h; }", anchor)
             page.wait_for_selector(f"#session_desc_{did}", timeout=8000)
@@ -276,12 +321,19 @@ def harvest_detail_modals(page, log=None) -> str:
             if modal_html:
                 out.append(f'<div id="cal_detail_{did}" style="display:none">{modal_html}</div>')
                 n += 1
+                consecutive_misses = 0
                 if log and n % 20 == 0:
                     log(f"  modals so far: {n}")
             else:
+                consecutive_misses += 1
                 errs.append(f"{did}: modal empty")
         except Exception as e:
+            consecutive_misses += 1
             errs.append(f"{did}: {e!r}"[:110])
+        if n == 0 and consecutive_misses >= 8:
+            if log:
+                log("aborting modal harvest after 8 consecutive initial misses")
+            break
     if log:
         log(f"detail modals harvested: {n} | errors: {len(errs)}")
         for e in errs[:5]:

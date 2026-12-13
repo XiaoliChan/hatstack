@@ -180,8 +180,15 @@ def wayback_event(event: dict) -> dict:
             if not isinstance(data, dict) or not data.get("sessions"):
                 say("json has no sessions, next candidate")
                 continue
-            n = len(data.get("sessions") or {})
-            say(f"OK json ({n} sessions) from {ts}")
+            from .parse import parse_event_json
+
+            parsed = parse_event_json(
+                {"region": event["region"], "year": year, "source_url": url}, data
+            )
+            if not parsed:
+                say(f"json had {len(data.get('sessions') or {})} raw sessions but 0 briefings, next candidate")
+                continue
+            say(f"OK json ({len(parsed)} briefings) from {ts}")
             return {
                 "status": "ok",
                 "kind": "json",
@@ -195,18 +202,23 @@ def wayback_event(event: dict) -> dict:
         return {"status": "failed", "region": event["region"], "year": year,
                 "meta": {"source": "wayback", "trace": trace}}
 
+    from .dataset import build_records
+
     for url in page_candidates(event):
-        body, ts, _final = _fetch_with_cdx(url, log=say)
+        body, ts, final_url = _fetch_with_cdx(url, log=say)
         if not body:
             say(f"no capture: {url}")
+            continue
+        if year >= 2013 and final_url and f"/{year}/" not in final_url and f"-{yy}/" not in final_url:
+            say(f"redirected to another year ({final_url}), skipping")
             continue
         html = body.decode("utf-8", "replace")
         n_pdfs = html.lower().count(".pdf")
         say(f"got {len(html)}B page via web.archive.org: {url} (pdfs: {n_pdfs})")
         # Accept legacy PDF briefings and 2003-2009 schedule tables uniformly as
-        # kind="legacy"; dataset.py dispatches parse_legacy_html vs parse_old_schedule.
+        # kind="legacy"; verify parser actually yields records before returning ok.
         if n_pdfs > 0 or (year <= 2009 and "speakers.html#" in html):
-            return {
+            cand = {
                 "status": "ok",
                 "kind": "legacy",
                 "region": event["region"],
@@ -215,6 +227,10 @@ def wayback_event(event: dict) -> dict:
                 "meta": {"source": "wayback", "url": url, "kind": "legacy",
                          "title": f"wayback {ts}", "trace": trace},
             }
+            if not build_records(f"{event['region']}-{year}", cand, conference="blackhat"):
+                say("legacy page parsed 0 talks, next candidate")
+                continue
+            return cand
     say("no usable wayback capture")
     return {"status": "failed", "region": event["region"], "year": year,
             "meta": {"source": "wayback", "trace": trace}}

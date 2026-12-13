@@ -52,8 +52,27 @@ def parse_filename(name: str, edition_num: int) -> dict | None:
     track = None
     if len(parts) >= 3 and parts[0].lower().rstrip("s").endswith(("village", "vilage")):
         track = re.sub(r"vilage", "Village", parts.pop(0), flags=re.I)
-    if len(parts) >= 2 and "(" not in parts[0] and len(parts[0].split()) <= 6:
-        speakers, title = parts[0], clean_title(" - ".join(parts[1:]))
+    if len(parts) >= 2:
+        # DC 34 villages switched to "DEF CON 34 - <Village> - <Title> - <Speaker>.pdf"
+        if edition_num >= 34 and track is not None:
+            speakers, title = parts[-1], clean_title(" - ".join(parts[:-1]))
+        else:
+            # Validate individual speaker chunks rather than rejecting '(' handles
+            # or multi-author lists (e.g. "Name (@handle) & Name2", 4-author talks).
+            spk_chunks = [
+                c.strip()
+                for c in re.split(r"[,;&]|\s+and\s+", parts[0], flags=re.I)
+                if c.strip()
+            ]
+            if (
+                len(parts[0]) <= 120
+                and not parts[0].endswith(("?", "!"))
+                and spk_chunks
+                and all(len(c.split()) <= 6 for c in spk_chunks)
+            ):
+                speakers, title = parts[0], clean_title(" - ".join(parts[1:]))
+            else:
+                speakers, title = "", clean_title(" - ".join(parts))
     else:
         speakers, title = "", clean_title(" - ".join(parts))
     if not title:

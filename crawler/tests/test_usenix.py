@@ -35,3 +35,22 @@ def test_parse_people_short_acronyms_and_trailing_country():
     assert [s["name"] for s in speakers] == ["Cassidy Gibson", "Daniel Olszewski", "Alice Lee", "Bob Kim"]
     assert speakers[2]["company"] == "MIT"
     assert "KAIST" in speakers[3]["company"]
+
+
+def test_parse_people_preserves_real_names_resembling_short_acronyms():
+    s1 = parse_people("Deepthi Mungara and Harshini Sri Ramulu, Paderborn University")
+    assert [s["name"] for s in s1] == ["Deepthi Mungara", "Harshini Sri Ramulu"]
+    assert all(s["company"] == "Paderborn University" for s in s1)
+
+    s2 = parse_people("Kit Murdock, David Oswald, Flavio D. Garcia, University of Birmingham")
+    assert [s["name"] for s in s2] == ["Kit Murdock", "David Oswald", "Flavio D. Garcia"]
+    assert all(s["company"] == "University of Birmingham" for s in s2)
+
+    s3 = parse_people("Vojtech Novak and Tu Le, Charles University; Israel Cohen, Technion")
+    assert [s["name"] for s in s3] == ["Vojtech Novak", "Tu Le", "Israel Cohen"]
+    assert s3[2]["company"] == "Technion"
+
+    s4 = parse_people("Alice Smith, UC San Diego; Bob Jones, imec-DistriNet")
+    assert [s["name"] for s in s4] == ["Alice Smith", "Bob Jones"]
+    assert s4[0]["company"] == "UC San Diego"
+    assert s4[1]["company"] == "imec-DistriNet"

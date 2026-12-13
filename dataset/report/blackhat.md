@@ -2,50 +2,50 @@
 
 | event | status | kind | sessions | note |
 |---|---|---|---|---|
-| asia-2026 | ok | rendered | 53 | falling back to rendered DOM (48 rows, 219899B detail modals) |
+| asia-2026 | ok | rendered | 54 | falling back to rendered DOM (48 rows, 219899B detail modals) |
 | eu-2026 | ok | rendered | 54 | falling back to rendered DOM (40 rows, 252094B detail modals) |
-| us-2026 | ok | rendered | 114 | falling back to rendered DOM (42 rows, 550222B detail modals) |
+| us-2026 | ok | rendered | 116 | falling back to rendered DOM (42 rows, 550222B detail modals) |
 | asia-2025 | ok | rendered | 48 | falling back to rendered DOM (44 rows, 196650B detail modals) |
-| eu-2025 | ok | json | 0 | OK json (3 sessions) from 20250910093528 |
+| eu-2025 | failed | - | 0 | cleared 0-briefing early wayback json; awaiting live re-crawl |
 | us-2025 | ok | rendered | 110 | falling back to rendered DOM (52 rows, 415393B detail modals) |
-| asia-2024 | ok | rendered | 42 | falling back to rendered DOM (44 rows, 169064B detail modals) |
+| asia-2024 | ok | rendered | 43 | falling back to rendered DOM (44 rows, 169064B detail modals) |
 | eu-2024 | ok | json | 47 | OK json (55 sessions) from 20250326102405 |
-| us-2024 | ok | rendered | 117 | falling back to rendered DOM (52 rows, 453723B detail modals) |
-| asia-2023 | ok | rendered | 43 | falling back to rendered DOM (44 rows, 160841B detail modals) |
-| eu-2023 | ok | rendered | 41 | falling back to rendered DOM (44 rows, 175632B detail modals) |
-| us-2023 | ok | rendered | 107 | falling back to rendered DOM (44 rows, 401188B detail modals) |
+| us-2024 | ok | rendered | 121 | falling back to rendered DOM (52 rows, 453723B detail modals) |
+| asia-2023 | ok | rendered | 44 | falling back to rendered DOM (44 rows, 160841B detail modals) |
+| eu-2023 | ok | rendered | 44 | falling back to rendered DOM (44 rows, 175632B detail modals) |
+| us-2023 | ok | rendered | 109 | falling back to rendered DOM (44 rows, 401188B detail modals) |
 | asia-2022 | ok | rendered | 34 | falling back to rendered DOM (28 rows, 133291B detail modals) |
 | eu-2022 | ok | rendered | 44 | falling back to rendered DOM (44 rows, 179952B detail modals) |
 | us-2022 | ok | rendered | 101 | falling back to rendered DOM (44 rows, 395084B detail modals) |
 | asia-2021 | ok | json | 40 | OK json (40 sessions) from 20251103175601 |
 | eu-2021 | ok | json | 72 | OK json (72 sessions) from 20260213092619 |
-| us-2021 | ok | rendered | 94 | falling back to rendered DOM (28 rows, 222325B detail modals) |
+| us-2021 | ok | rendered | 95 | falling back to rendered DOM (28 rows, 222325B detail modals) |
 | asia-2020 | ok | json | 40 | OK json (40 sessions) from 20230518055909 |
 | eu-2020 | ok | rendered | 39 | falling back to rendered DOM (28 rows, 150679B detail modals) |
-| us-2020 | ok | rendered | 93 | falling back to rendered DOM (28 rows, 360301B detail modals) |
+| us-2020 | ok | rendered | 94 | falling back to rendered DOM (28 rows, 360301B detail modals) |
 | asia-2019 | ok | json | 38 | OK json (38 sessions) from 20220119222917 |
 | eu-2019 | ok | json | 46 | OK json (61 sessions) from 20220924074936 |
 | us-2019 | ok | rendered | 123 | falling back to rendered DOM (28 rows, 435753B detail modals) |
 | asia-2018 | ok | json | 36 | OK json (36 sessions) from 20220119222926 |
 | eu-2018 | ok | rendered | 46 | falling back to rendered DOM (26 rows, 165312B detail modals) |
 | us-2018 | ok | json | 118 | OK json (118 sessions) from 20250320203753 |
-| asia-2017 | ok | rendered | 34 | falling back to rendered DOM (24 rows, 118582B detail modals) |
-| eu-2017 | ok | legacy | 42 | got 141782B page via web.archive.org: https://www.blackhat.com/eu-17/briefings.html (pdfs: 66) |
-| us-2017 | ok | legacy | 98 | legacy page 348980B, pdf refs 146 |
-| asia-2016 | ok | legacy | 26 | legacy page 90254B, pdf refs 38 |
-| eu-2016 | ok | legacy | 39 | got 152451B page via web.archive.org: https://www.blackhat.com/eu-16/briefings.html (pdfs: 59) |
-| us-2016 | ok | legacy | 105 | legacy page 366273B, pdf refs 167 |
-| asia-2015 | ok | legacy | 25 | got 79953B page via web.archive.org: https://www.blackhat.com/asia-15/briefings.html (pdfs: 35) |
-| eu-2015 | ok | legacy | 39 | legacy page 123949B, pdf refs 61 |
-| us-2015 | ok | legacy | 92 | legacy page 296839B, pdf refs 146 |
-| asia-2014 | ok | legacy | 30 | got 68608B page via web.archive.org: https://www.blackhat.com/asia-14/archives.html (pdfs: 36) |
-| eu-2014 | ok | legacy | 34 | legacy page 119833B, pdf refs 56 |
-| us-2014 | ok | legacy | 90 | got 261052B page via web.archive.org: https://www.blackhat.com/us-14/archives.html (pdfs: 137) |
+| asia-2017 | ok | rendered | 35 | falling back to rendered DOM (24 rows, 118582B detail modals) |
+| eu-2017 | ok | legacy | 41 | got 141782B page via web.archive.org: https://www.blackhat.com/eu-17/briefings.html (pdfs: 66) |
+| us-2017 | ok | legacy | 97 | legacy page 348980B, pdf refs 146 |
+| asia-2016 | ok | legacy | 25 | legacy page 90254B, pdf refs 38 |
+| eu-2016 | ok | legacy | 38 | got 152451B page via web.archive.org: https://www.blackhat.com/eu-16/briefings.html (pdfs: 59) |
+| us-2016 | ok | legacy | 104 | legacy page 366273B, pdf refs 167 |
+| asia-2015 | ok | legacy | 24 | got 79953B page via web.archive.org: https://www.blackhat.com/asia-15/briefings.html (pdfs: 35) |
+| eu-2015 | ok | legacy | 38 | legacy page 123949B, pdf refs 61 |
+| us-2015 | ok | legacy | 91 | legacy page 296839B, pdf refs 146 |
+| asia-2014 | ok | legacy | 29 | got 68608B page via web.archive.org: https://www.blackhat.com/asia-14/archives.html (pdfs: 36) |
+| eu-2014 | ok | legacy | 33 | legacy page 119833B, pdf refs 56 |
+| us-2014 | ok | legacy | 89 | got 261052B page via web.archive.org: https://www.blackhat.com/us-14/archives.html (pdfs: 137) |
 | asia-2013 | failed | - | 0 | all attempts exhausted |
-| eu-2013 | ok | legacy | 32 | got 99445B page via web.archive.org: https://www.blackhat.com/eu-13/archives.html (pdfs: 51) |
-| us-2013 | ok | legacy | 92 | got 254913B page via web.archive.org: https://www.blackhat.com/us-13/archives.html (pdfs: 142) |
+| eu-2013 | ok | legacy | 30 | got 99445B page via web.archive.org: https://www.blackhat.com/eu-13/archives.html (pdfs: 51) |
+| us-2013 | ok | legacy | 88 | got 254913B page via web.archive.org: https://www.blackhat.com/us-13/archives.html (pdfs: 142) |
 | eu-2012 | ok | legacy | 45 | legacy page 120172B, pdf refs 133 |
-| us-2012 | ok | legacy | 77 | got 237713B page via web.archive.org: https://www.blackhat.com/html/bh-us-12/bh-us-12-archives.html (pdfs: 147) |
+| us-2012 | ok | legacy | 74 | got 237713B page via web.archive.org: https://www.blackhat.com/html/bh-us-12/bh-us-12-archives.html (pdfs: 147) |
 | eu-2011 | ok | legacy | 20 | legacy page 56509B, pdf refs 24 |
 | us-2011 | ok | legacy | 59 | got 173639B page via web.archive.org: https://www.blackhat.com/html/bh-us-11/bh-us-11-archives.html (pdfs: 108) |
 | eu-2010 | ok | legacy | 26 | legacy page 63028B, pdf refs 42 |
@@ -73,7 +73,7 @@
 | asia-2002 | failed | - | 0 | all attempts exhausted |
 | eu-2002 | failed | - | 0 | all attempts exhausted |
 | asia-2001 | failed | - | 0 | all attempts exhausted |
-| eu-2001 | ok | legacy | 0 | legacy page 11639B, pdf refs 0 |
+| eu-2001 | failed | - | 0 | cleared 0-record legacy capture |
 | asia-2000 | failed | - | 0 | all attempts exhausted |
 | eu-2000 | failed | - | 0 | all attempts exhausted |
 | us-1999 | failed | - | 0 | all attempts exhausted |

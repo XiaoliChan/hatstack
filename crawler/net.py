@@ -20,7 +20,8 @@ UA = (
 def curl_get(url: str, timeout: int = 60) -> tuple[int, str]:
     try:
         p = subprocess.run(
-            ["curl", "-4", "-sSL", "--max-time", str(timeout),
+            ["curl", "-4", "-g", "-sSL", "--proto", "=http,https",
+             "--proto-redir", "=http,https", "--max-time", str(timeout),
              "-A", UA, "-w", "\n%{http_code}", "--", url],
             capture_output=True, timeout=timeout + 30,
         )
@@ -64,7 +65,7 @@ def curl_get_retry(
 def autoindex_entries(base_url: str, path: str = "", timeout: int = 60, log=None) -> list[str]:
     """Entries (files+dirs) of an Apache-style autoindex directory, percent-decoded."""
     base = base_url if base_url.endswith("/") else base_url + "/"
-    url = urljoin(base, quote(path, safe="/"))
+    url = urljoin(base, quote(path.lstrip("/"), safe="/"))
     code, text = curl_get_retry(url, timeout=timeout)
     if code == 404:
         return []
@@ -73,8 +74,8 @@ def autoindex_entries(base_url: str, path: str = "", timeout: int = 60, log=None
             log(f"HTTP {code}: {path}")
         return []
     out = []
-    for h in re.findall(r'href="([^"?#]+)"', text):
-        if "://" in h or h.startswith(("/", "#", "../", "./")) or h in (".", ".."):
+    for h in re.findall(r"""href\s*=\s*["']([^"'?#]+)["']""", text, re.I):
+        if ":" in h or h.startswith(("/", "#", "../", "./")) or h in (".", ".."):
             continue
         out.append(unquote(html_mod.unescape(h)))
     return out

@@ -31,8 +31,45 @@ def test_save_capture_if_better_never_clobbers_ok_with_failed(tmp_path):
     captures2 = {"ev-2": rich}
     (tmp_path / "ev-2.json").write_text(json.dumps(rich), encoding="utf-8")
     degraded = {"status": "ok", "kind": "records", "records": [{"id": "r-0"}]}
-    saved2 = save_capture_if_better(tmp_path, captures2, "ev-2", degraded)
+    saved2 = save_capture_if_better(tmp_path, captures2, "ev-2", degraded, conf_id="demo")
     assert len(saved2["records"]) == 20
+
+    # Guard against json -> rendered downgrade even when rendered has +1 talk
+    json_cap = {
+        "status": "ok",
+        "kind": "json",
+        "region": "us",
+        "year": 2024,
+        "data": {
+            "sessions": {
+                "1": {
+                    "type": "Briefings",
+                    "title": "Real Talk",
+                    "speakers": [{"person_id": 1}],
+                    "bh_files": {},
+                }
+            },
+            "speakers": {"1": {"first_name": "Alice", "last_name": "Smith"}},
+        },
+    }
+    rendered_cap = {
+        "status": "ok",
+        "kind": "rendered",
+        "region": "us",
+        "year": 2024,
+        "html": (
+            '<li class="cal_row_content"><span itemprop="summary"><a href="#1">Real Talk One</a></span></li>'
+            '<li class="cal_row_content"><span itemprop="summary"><a href="#2">Extra Keynote Two</a></span></li>'
+        ),
+    }
+    captures3 = {"us-2024": json_cap}
+    (tmp_path / "us-2024.json").write_text(json.dumps(json_cap), encoding="utf-8")
+    saved3 = save_capture_if_better(tmp_path, captures3, "us-2024", rendered_cap, conf_id="blackhat")
+    assert saved3["kind"] == "json"
+
+    # force=True bypasses regression guard for intentional cache cleanups
+    forced = save_capture_if_better(tmp_path, captures2, "ev-2", degraded, conf_id="demo", force=True)
+    assert len(forced["records"]) == 1
 
 
 def test_run_editions_skips_ok_and_skipped_and_respects_limit(tmp_path):
@@ -75,30 +112,44 @@ def test_ccc_disambiguates_lightning_talks_and_infers_camp1999_year():
     assert recs[0]["event"]["year"] == 1999
 
 
-def test_deepsec_parses_year_from_subdir_and_avoids_first_word_speaker():
+def test_deepsec_parses_year_from_subdir_and_handles_both_naming_eras():
     rec = parse_pdf_entry("Slides/2018/", "Bring_Your_Own_Daemons_Handout.pdf")
     assert rec["event"]["year"] == 2018
     assert rec["speakers"] == []
     assert rec["title"] == "Bring Your Own Daemons Handout"
     assert rec["files"]["slides"] == "https://deepsec.net/docs/Slides/2018/Bring_Your_Own_Daemons_Handout.pdf"
 
-    rec2 = parse_pdf_entry("Talks/2019/", "Jane Doe - Kernel Fun.pdf")
-    assert rec2["speakers"] == [{"name": "Jane Doe", "company": None, "role": None}]
-    assert rec2["title"] == "Kernel Fun"
-    assert "%20" in rec2["files"]["slides"]
+    # 2009/2011-2013 prefixed era: Speaker - Title
+    rec_old = parse_pdf_entry("Slides/2012/", "DeepSec_2012_Jane_Doe_-_Kernel_Fun.pdf")
+    assert rec_old["speakers"] == [{"name": "Jane Doe", "company": None, "role": None}]
+    assert rec_old["title"] == "Kernel Fun"
+
+    # 2014-2024 unprefixed era: Title - Speaker
+    rec_new = parse_pdf_entry("Slides/2014/", "Why_Antivirus_Fails_-_Daniel_Sauder.pdf")
+    assert rec_new["title"] == "Why Antivirus Fails"
+    assert rec_new["speakers"] == [{"name": "Daniel Sauder", "company": None, "role": None}]
+
+    rec_keynote = parse_pdf_entry("Slides/2022/", "Keynote_-_Complexity_killed_the_Cat_-_René_Pfeiffer.pdf")
+    assert rec_keynote["title"] == "Keynote - Complexity killed the Cat"
+    assert rec_keynote["speakers"] == [{"name": "René Pfeiffer", "company": None, "role": None}]
 
 
-def test_kcon_filters_schedule_noise_and_avoids_mixed_cjk_collisions():
+def test_kcon_filters_schedule_noise_and_preserves_handles_and_nan():
     html = """
     <div class="title">08/24 上午  [ 09:00-12:00 ]</div>
     <div class="title">扫一扫，大会资讯尽在掌握</div>
     <div class="title">ChromePatchGap在亿级用户量IM中的漏洞利用 · 张三</div>
     <div class="title">新一代ChromePatchGap在亿级用户量IM中的漏洞利用 · 李四</div>
+    <div class="title">安全之眼：大模型时代下的攻与防 · 祝荣吉（BlBana）</div>
+    <div class="title">知道创宇404实验室发布：漏洞研究 · K、NaN</div>
     """
     recs = parse_year_page(html, 2024)
-    assert len(recs) == 2
-    assert recs[0]["id"] != recs[1]["id"]
+    assert len(recs) == 4
+    assert len({r["id"] for r in recs}) == 4
     assert recs[0]["speakers"][0]["name"] == "张三"
+    assert recs[2]["title"] == "安全之眼：大模型时代下的攻与防"
+    assert recs[2]["speakers"][0]["name"] == "祝荣吉（BlBana）"
+    assert [s["name"] for s in recs[3]["speakers"]] == ["K", "NaN"]
 
 
 def test_offensivecon_splits_multi_speakers_and_disambiguates_keynotes():
@@ -193,6 +244,7 @@ def test_slugify_handles_long_titles_and_trailing_hyphens():
 
 def test_cli_safe_segment_and_corrupt_dataset_guard(tmp_path):
     assert _safe_segment("US-24") == "US-24"
+    assert _safe_segment("Taking on the Dark Fleet... in Cyberspace!.pdf") == "Taking on the Dark Fleet... in Cyberspace!.pdf"
     assert _safe_segment("..") == ""
     assert _safe_segment("../etc/passwd") == ""
 
@@ -210,10 +262,18 @@ def test_cli_safe_segment_and_corrupt_dataset_guard(tmp_path):
 
     assert cmd_crawl(Args()) == 1
 
-    class DlArgs:
+    class BadTypeArgs:
         types = "invalid_type"
         dataset = str(bad_ds)
         event = None
         dest = str(tmp_path / "save")
 
-    assert cmd_download(DlArgs()) == 1
+    assert cmd_download(BadTypeArgs()) == 1
+
+    class CorruptDsArgs:
+        types = "slides"
+        dataset = str(bad_ds)
+        event = None
+        dest = str(tmp_path / "save")
+
+    assert cmd_download(CorruptDsArgs()) == 1

@@ -6,6 +6,7 @@ speaker anchor links. Slides are not published on-site for most years.
 from __future__ import annotations
 
 import re
+from datetime import datetime, timezone
 
 from bs4 import BeautifulSoup
 
@@ -17,7 +18,7 @@ NAME = "OffensiveCon"
 DESCRIPTION = "Berlin conference focused on offensive security and exploit development, since 2018."
 URL = "https://www.offensivecon.org/"
 BASE = "https://www.offensivecon.org"
-YEARS = [2026, 2025, 2024, 2023, 2022, 2020]
+YEARS = [y for y in range(datetime.now(timezone.utc).year, 2019, -1) if y != 2021]
 
 
 def parse_speakers_page(html: str, year: int, url: str) -> list[dict]:
@@ -45,11 +46,16 @@ def parse_speakers_page(html: str, year: int, url: str) -> list[dict]:
                 if 2 <= len(name) < 60 and name.lower() not in seen_names:
                     seen_names.add(name.lower())
                     speakers.append({"name": name, "company": None, "role": None})
-        rid = f"ocon{str(year)[2:]}-{slugify(title)}"
+        base_rid = f"ocon{str(year)[2:]}-{slugify(title)}"
+        rid = base_rid
         if rid in seen_ids:
             # Disambiguate duplicate titles (e.g. multiple "Keynote" talks per year)
             suffix = slugify(speakers[0]["name"], max_len=20) if speakers else str(i)
-            rid = f"{rid}-{suffix}"
+            rid = f"{base_rid}-{suffix}"
+            seq = 2
+            while rid in seen_ids:
+                rid = f"{base_rid}-{suffix}-{seq}"
+                seq += 1
         seen_ids.add(rid)
         records.append(
             {

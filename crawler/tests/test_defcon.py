@@ -103,3 +103,27 @@ def test_records_kind_injects_conference():
     out = build_records("dc-32", cap, conference="defcon")
     assert out[0]["conference"] == "defcon"
     assert "conference" not in cap["records"][0]  # no in-place mutation
+
+
+def test_parse_dc34_village_reversed_order_and_handles():
+    v = parse_filename(
+        "DEF CON 34 - Aerospace Village - Hacking Airplanes at the NTSB - David Case and Jonathan Xue.pdf",
+        34,
+    )
+    assert v["track"] == "Aerospace Village"
+    assert v["title"] == "Hacking Airplanes at the NTSB"
+    assert v["speakers_text"] == "David Case and Jonathan Xue"
+
+    h = parse_filename(
+        "DEF CON 33 - Richard Hyunho Im (@richeeta) & Denis Smajlović - Browser Sandbox Escapes.pdf",
+        33,
+    )
+    assert h["title"] == "Browser Sandbox Escapes"
+    assert "(@richeeta)" in h["speakers_text"]
+
+    m = parse_filename(
+        "DEF CON 34 - Daniel Justice, Jae Sung Kim, La Alsulaim, Shreya G Savadatti - Hardware Fault Injection.pdf",
+        34,
+    )
+    assert m["title"] == "Hardware Fault Injection"
+    assert "Daniel Justice" in m["speakers_text"]

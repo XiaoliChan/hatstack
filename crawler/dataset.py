@@ -10,6 +10,7 @@ from importlib import import_module
 from pathlib import Path
 
 from .parse import (
+    _event_base_url,
     _norm_file_url,
     parse_event_json,
     parse_legacy_html,
@@ -18,7 +19,19 @@ from .parse import (
 )
 
 REGION_ORDER = {"us": 0, "eu": 1, "asia": 2}
-_BH_TITLE_YEAR_RE = re.compile(r"Black\s+Hat\s+(?:USA|Europe|Asia)\s+(20\d{2})", re.I)
+_BH_TITLE_RE = re.compile(r"Black\s+Hat(?:\s+(USA|Europe|Asia|MEA|Japan))?\s+((?:19|20)\d{2})", re.I)
+_TITLE_REGION_MAP = {"usa": "us", "europe": "eu", "asia": "asia", "japan": "asia", "mea": "mea"}
+
+
+def _bh_title_mismatches(title: str, region: str, year: int) -> bool:
+    matches = _BH_TITLE_RE.findall(title or "")
+    if not matches:
+        return False
+    years = {int(y) for _, y in matches}
+    if year not in years:
+        return True
+    regions = {_TITLE_REGION_MAP[r.lower()] for r, _ in matches if r}
+    return bool(regions and region not in regions)
 
 
 def atomic_write_json(path: Path, data) -> None:
@@ -61,11 +74,13 @@ def build_records(event_key: str, capture: dict, conference: str = "blackhat") -
         event = {"region": region, "year": year, "source_url": capture.get("meta", {}).get("url")}
         if kind == "rendered":  # live page rendered without XHR
             title = str(capture.get("meta", {}).get("title") or "")
-            title_years = {int(y) for y in _BH_TITLE_YEAR_RE.findall(title)}
-            if title_years and year not in title_years:
+            if _bh_title_mismatches(title, region, year):
                 return []
             records = parse_rendered_schedule(event, capture.get("html", ""))
         elif kind == "json":
+            title = str(capture.get("meta", {}).get("title") or "")
+            if _bh_title_mismatches(title, region, year):
+                return []
             data = capture.get("data")
             records = parse_event_json(event, data) if isinstance(data, dict) else []
         else:
@@ -92,11 +107,12 @@ def build_dataset(
     captured: set[tuple[str, str | None, int | None, str | None]] = set()
     for conf_id, captures in per_conf.items():
         for key in sorted(captures):
-            recs = build_records(key, captures[key], conference=conf_id)
+            cap = captures[key]
+            recs = build_records(key, cap, conference=conf_id)
             if capture_counts is not None:
                 capture_counts[(conf_id, key)] = len(recs)
             records.extend(recs)
-            if captures[key].get("status") == "ok":
+            if isinstance(cap, dict) and cap.get("status") == "ok":
                 for r in recs:
                     ev = r.get("event", {})
                     captured.add((conf_id, ev.get("region"), ev.get("year"), ev.get("label")))
@@ -114,10 +130,16 @@ def build_dataset(
                 for u in files.values() if u
             ):
                 base = rec.get("source_url")
-                rec = {
-                    **rec,
-                    "files": {k: _norm_file_url(v, base) for k, v in files.items()},
-                }
+                if not base and conf == "blackhat" and ev.get("region") and ev.get("year"):
+                    base = _event_base_url({"region": ev["region"], "year": ev["year"]})
+                norm_files = {}
+                for k, v in files.items():
+                    if isinstance(v, str) and v and not base and not v.lower().startswith(("http://", "https://")):
+                        # Preserve relative path when no base_url exists rather than wiping to None
+                        norm_files[k] = v.replace(" ", "%20")
+                    else:
+                        norm_files[k] = _norm_file_url(v, base)
+                rec = {**rec, "files": norm_files}
             records.append(rec)
     seen: set[tuple[str, str]] = set()
     unique = []
@@ -134,7 +156,7 @@ def build_dataset(
     ))
     conference_ids = sorted(
         {r["conference"] for r in unique}
-        | {c for c, caps in per_conf.items() if any(v.get("status") == "ok" for v in caps.values())}
+        | {c for c, caps in per_conf.items() if any(isinstance(v, dict) and v.get("status") == "ok" for v in caps.values())}
     )
     # manifest metadata comes from the adapters themselves — zero frontend hardcoding
     conferences = []
@@ -159,8 +181,10 @@ def build_dataset(
     regions_per_conf: dict[str, set[str]] = {}
     for r in unique:
         conf = r["conference"]
-        region = r["event"]["region"]
-        year = r["event"]["year"]
+        ev = r.get("event") or {}
+        region = str(ev.get("region") or "")
+        raw_year = ev.get("year")
+        year = int(raw_year) if isinstance(raw_year, (int, float)) or (isinstance(raw_year, str) and raw_year.isdigit()) else 0
         regions_per_conf.setdefault(conf, set()).add(region)
         key = f"{conf}|{region}|{year}"
         e = editions.setdefault(key, {
@@ -246,6 +270,8 @@ def build_report(
         ok_n = fail_n = 0
         for key in sorted(captures, key=_year_sort_key):
             cap = captures[key]
+            if not isinstance(cap, dict):
+                continue
             meta = cap.get("meta", {})
             note = _format_note(cap)
             if capture_counts is not None and (conf_id, key) in capture_counts:
@@ -302,7 +328,8 @@ def write_outputs(
             f"| {e['key']} | {e['status']} | {e['kind'] or '-'} | {e['sessions']} | {e['note'] or ''} |"
             for e in cr["events"]
         ]
-        (report_dir / f"{cr['id']}.md").write_text(
+        safe_cid = re.sub(r"[^A-Za-z0-9._-]", "_", str(cr["id"])).strip(".") or "conf"
+        (report_dir / f"{safe_cid}.md").write_text(
             f"# {cr['id']} crawl report\n\n"
             "| event | status | kind | sessions | note |\n|---|---|---|---|---|\n"
             + "\n".join(rows) + "\n",

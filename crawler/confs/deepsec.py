@@ -31,18 +31,29 @@ def parse_pdf_entry(rel_dir: str, name: str) -> dict | None:
     # Extract year from either directory path (e.g. Slides/2018/) or filename
     year_m = re.search(r"(20\d\d)", f"{rel_dir}/{name}")
     year = int(year_m.group(1)) if year_m else 0
-    # Strip leading "DeepSec_2011_" prefix and normalize underscores before splitting " - "
+    # Two DeepSec naming eras:
+    # - 2009/2011-2013 ("DeepSec_YYYY_<Speaker>_-_<Title>.pdf"): Speaker first
+    # - 2014-2024 (no DeepSec_YYYY_ prefix, "<Title>_-_<Speaker>.pdf"): Title first
+    has_prefix = bool(re.match(r"^DeepSec[-_ ]*20\d\d[-_ ]*", stem, flags=re.I))
     cleaned = re.sub(r"^DeepSec[-_ ]*20\d\d[-_ ]*", "", stem, flags=re.I)
     cleaned = re.sub(r"_+", " ", cleaned).strip()
     if " - " in cleaned:
-        spk_raw, _, title_raw = cleaned.partition(" - ")
+        if has_prefix:
+            spk_raw, _, title_raw = cleaned.partition(" - ")
+        else:
+            title_raw, _, spk_raw = cleaned.rpartition(" - ")
         spk = spk_raw.strip()
-        speakers = (
-            [{"name": spk, "company": None, "role": None}]
-            if 2 <= len(spk) < 45 and len(spk.split()) <= 4
-            else []
+        is_person = (
+            2 <= len(spk) < 45
+            and len(spk.split()) <= 4
+            and not re.search(r"[\[\]{}()\d:/]", spk)
         )
-        title = title_raw.strip() or cleaned
+        if is_person and title_raw.strip():
+            speakers = [{"name": spk, "company": None, "role": None}]
+            title = title_raw.strip()
+        else:
+            speakers = []
+            title = cleaned
     else:
         speakers = []
         title = cleaned or stem
@@ -104,6 +115,8 @@ def collect(ctx: dict) -> dict[str, dict]:
         "records": records,
         "meta": {"source": BASE, "url": BASE, "title": "DeepSec", "trace": trace},
     }
-    saved = save_capture_if_better(cache_dir, captures, "all", cap)
+    saved = save_capture_if_better(
+        cache_dir, captures, "all", cap, conf_id=ID, force=bool(ctx.get("force"))
+    )
     print(f"    DeepSec total: {len(saved.get('records', []))} talks")
     return captures

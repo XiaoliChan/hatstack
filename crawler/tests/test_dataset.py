@@ -190,3 +190,37 @@ def test_build_records_rejects_rendered_year_mismatch():
         "meta": {"title": "Black Hat Europe 2026 | Briefings Schedule"},
     }
     assert build_records("eu-2025", cap, conference="blackhat") == []
+
+
+def test_build_dataset_preserves_prior_relative_urls_and_handles_none_year():
+    prior = [
+        {
+            "id": "demo-rel",
+            "conference": "demo",
+            "event": {"region": "eu", "year": None, "label": "Demo"},
+            "title": "Prior Relative Talk",
+            "speakers": [],
+            "abstract": "",
+            "track": None,
+            "files": {"slides": "slides/my talk.pdf", "whitepaper": None, "tool": None},
+            "video_url": None,
+            "source_url": None,
+        },
+        {
+            "id": "us07-rel",
+            "conference": "blackhat",
+            "event": {"region": "us", "year": 2007, "label": "US-07"},
+            "title": "Old Black Hat Talk",
+            "speakers": [],
+            "abstract": "",
+            "track": None,
+            "files": {"slides": "presentations/bh-usa-07/talk.pdf", "whitepaper": None, "tool": None},
+            "video_url": None,
+            "source_url": None,
+        },
+    ]
+    ds = build_dataset({}, prior_sessions=prior)
+    by_id = {s["id"]: s for s in ds["sessions"]}
+    assert by_id["demo-rel"]["files"]["slides"] == "slides/my%20talk.pdf"
+    assert by_id["us07-rel"]["files"]["slides"] == "https://www.blackhat.com/us-07/presentations/bh-usa-07/talk.pdf"
+    assert any(e["conference"] == "demo" and e["year"] == 0 for e in ds["editions"])

@@ -123,3 +123,67 @@ def test_rendered_schedule_extracts_preformers_typo_and_modal_company():
     recs = parse_rendered_schedule({"region": "us", "year": 2024}, html)
     assert len(recs) == 1
     assert recs[0]["speakers"] == [{"name": "Alice Lee", "company": "Acme Labs", "role": "Principal Researcher"}]
+
+
+def test_rendered_schedule_keeps_real_talks_extracts_tools_and_preserves_corp_suffixes():
+    html = """<html><body><ul id="cal_content_Day">
+    <li class="cal_row_content">
+      <div itemprop="summary"><a data-id="1" href="#pool-1">The Pool Party You Will Never Forget</a></div>
+      <div class="session-speakers" itemprop="preformers"><a class="speaker_link">Alon Leviev</a></div>
+    </li>
+    <li class="cal_row_content">
+      <div itemprop="summary"><a data-id="2" href="#break-2">Afternoon Refreshment Break</a></div>
+    </li>
+    </ul>
+    <div id="harvested_details">
+      <div id="cal_detail_1">
+        <span class="session-speaker">
+          <a class="speaker_link">Alon Leviev</a>
+          <span class="session-speaker-title">Senior Security Researcher, Huawei Technologies Co., Ltd.</span>
+        </span>
+        <a href="https://i.blackhat.com/eu-23/slides.pdf">Download Presentation</a>
+        <a href="https://i.blackhat.com/eu-23/paper.pdf">Download Whitepaper</a>
+        <a href="github.com/SafeBreach-Labs/PoolParty">Download Tool</a>
+      </div>
+    </div></body></html>"""
+    recs = parse_rendered_schedule({"region": "eu", "year": 2023}, html)
+    assert len(recs) == 1
+    assert recs[0]["title"] == "The Pool Party You Will Never Forget"
+    assert recs[0]["speakers"] == [{
+        "name": "Alon Leviev",
+        "company": "Huawei Technologies Co., Ltd.",
+        "role": "Senior Security Researcher",
+    }]
+    assert recs[0]["files"]["slides"] == "https://i.blackhat.com/eu-23/slides.pdf"
+    assert recs[0]["files"]["whitepaper"] == "https://i.blackhat.com/eu-23/paper.pdf"
+    assert recs[0]["files"]["tool"] == "https://github.com/SafeBreach-Labs/PoolParty"
+
+
+def test_legacy_wp_priority_section_boundary_plus_speakers_and_h3_cospeakers():
+    html = """<html><body>
+      <h2>Briefings</h2>
+      <div class="talk">
+        <h2>Attacking Firmware Interfaces in 2017</h2>
+        <a href="https://i.blackhat.com/us-17/talk.pdf"><img title="Presentation"/></a>
+        <a href="https://i.blackhat.com/us-17/talk-wp.pdf"><img title="Presentation"/></a>
+        <h3>Presented By</h3>
+        <div>Elie Bursztein + Ivan\tFontarensky + Matthieu Martin</div>
+      </div>
+      <div class="talk">
+        <h2>Heap Feng Shui in 2008</h2>
+        <h3>Alexander Sotirov, Mark Dowd</h3>
+        <a href="https://i.blackhat.com/us-08/heap.pdf">Slides</a>
+      </div>
+    </body></html>"""
+    recs = parse_legacy_html({"region": "us", "year": 2017}, html)
+    assert [r["title"] for r in recs] == [
+        "Attacking Firmware Interfaces in 2017",
+        "Heap Feng Shui in 2008",
+    ]
+    assert recs[0]["files"]["slides"] == "https://i.blackhat.com/us-17/talk.pdf"
+    assert recs[0]["files"]["whitepaper"] == "https://i.blackhat.com/us-17/talk-wp.pdf"
+    assert [s["name"] for s in recs[0]["speakers"]] == [
+        "Elie Bursztein", "Ivan Fontarensky", "Matthieu Martin"
+    ]
+    assert [s["name"] for s in recs[1]["speakers"]] == ["Alexander Sotirov", "Mark Dowd"]
+    assert all(s["company"] is None for s in recs[1]["speakers"])

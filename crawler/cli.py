@@ -23,10 +23,13 @@ VALID_FILE_TYPES = {"slides", "whitepaper", "tool"}
 
 
 def _safe_segment(raw: str) -> str:
-    """Sanitize a single path segment (no traversal, separators, or null bytes)."""
-    cleaned = unquote(raw or "").replace("\x00", "")
-    cleaned = re.sub(r"[/\\]+", "_", cleaned).strip()
-    if not cleaned or cleaned in (".", "..") or ".." in cleaned:
+    """Sanitize a single path segment (reject traversal components while
+    allowing legitimate ellipsis like '...pdf' in real conference filenames)."""
+    decoded = unquote(raw or "").replace("\x00", "")
+    if re.search(r"(?:^|[/\\])\.\.(?:$|[/\\])", decoded):
+        return ""
+    cleaned = re.sub(r"[/\\]+", "_", decoded).strip()
+    if not cleaned or cleaned in (".", ".."):
         return ""
     return cleaned
 
@@ -40,7 +43,11 @@ def _load_conf_caches(cache_root: Path, ids: list[str] | None) -> dict[str, dict
         if cdir.exists():
             for f in sorted(cdir.glob("*.json")):
                 try:
-                    caps[f.stem] = json.loads(f.read_text(encoding="utf-8"))
+                    loaded = json.loads(f.read_text(encoding="utf-8"))
+                    if not isinstance(loaded, dict):
+                        print(f"warning: non-object cache file {f.name}")
+                        continue
+                    caps[f.stem] = loaded
                 except Exception as e:
                     print(f"warning: unreadable cache file {f.name}: {e!r}")
                     continue
@@ -62,6 +69,7 @@ def cmd_crawl(args) -> int:
             "events": events_list,
             "limit": args.limit,
             "refresh": args.refresh,
+            "force": getattr(args, "force", False),
             "use_cache": args.use_cache,
             "cache_dir": cache_root / adapter.ID,
             "cache_read": per_conf.get(adapter.ID, {}),
@@ -96,8 +104,14 @@ def cmd_download(args) -> int:
         return 1
 
     ds_path = Path(args.dataset)
-    data = json.loads(ds_path.read_text(encoding="utf-8"))
-    sessions = data["sessions"]
+    try:
+        data = json.loads(ds_path.read_text(encoding="utf-8"))
+        sessions = data["sessions"]
+        if not isinstance(sessions, list):
+            raise ValueError("dataset.sessions is not a list")
+    except Exception as e:
+        print(f"ERROR: cannot read dataset {ds_path}: {e!r}", file=sys.stderr)
+        return 1
     if args.event:
         label = args.event.upper()
         sessions = [s for s in sessions if s["event"]["label"].upper() == label]
@@ -135,7 +149,13 @@ def cmd_download(args) -> int:
             continue
         if target in seen_targets and seen_targets[target] != url:
             safe_sid = _safe_segment(sid) or "dup"
-            target = (dest / safe_label / f"{safe_sid}-{filename}").resolve()
+            base_target = (dest / safe_label / f"{safe_sid}-{filename}").resolve()
+            cand = base_target
+            seq = 2
+            while cand in seen_targets and seen_targets[cand] != url:
+                cand = (dest / safe_label / f"{safe_sid}-{seq}-{filename}").resolve()
+                seq += 1
+            target = cand
             if not target.is_relative_to(dest):
                 fail += 1
                 print(f"SKIP path escape for {url}")
@@ -144,19 +164,19 @@ def cmd_download(args) -> int:
         if target.exists() and target.stat().st_size > 0:
             skip += 1
             continue
-        target.parent.mkdir(parents=True, exist_ok=True)
         part = target.with_suffix(target.suffix + ".part")
         try:
             with requests.get(url, headers=headers, timeout=90, stream=True) as r:
                 if r.status_code != 200:
                     fail += 1
                     print(f"HTTP {r.status_code} {url}")
-                    continue
-                with open(part, "wb") as f:
-                    for chunk in r.iter_content(65536):
-                        f.write(chunk)
-            part.replace(target)
-            ok += 1
+                else:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    with open(part, "wb") as f:
+                        for chunk in r.iter_content(65536):
+                            f.write(chunk)
+                    part.replace(target)
+                    ok += 1
         except Exception as e:
             part.unlink(missing_ok=True)
             fail += 1
@@ -176,6 +196,7 @@ def main(argv=None) -> int:
     p.add_argument("--events", nargs="*", help="event keys, e.g. us-2024 asia-2021")
     p.add_argument("--limit", type=int, default=0)
     p.add_argument("--refresh", action="store_true", help="ignore cache, re-crawl everything")
+    p.add_argument("--force", action="store_true", help="bypass cache regression guard when overwriting")
     p.add_argument("--use-cache", action="store_true", help="no network; rebuild from cache only")
     p.add_argument("--out", default="dataset", help="output dir (dataset.json + reports)")
     p.add_argument("--cache-dir", default=str(DEFAULT_CACHE))

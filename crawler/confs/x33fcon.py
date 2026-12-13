@@ -4,6 +4,7 @@ markdown files. Archives live at archive/<year>/con.md with agenda tables:
 from __future__ import annotations
 
 import re
+from datetime import datetime, timezone
 from urllib.parse import quote
 
 from crawler.confs import run_editions
@@ -13,7 +14,7 @@ ID = "x33fcon"
 NAME = "x33fcon"
 URL = "https://x33fcon.com/"
 DESCRIPTION = "Polish conference where blue and red teams meet, since 2017."
-YEARS = [2026, 2025, 2024, 2023, 2022, 2021, 2020, 2019, 2018, 2017]
+YEARS = list(range(datetime.now(timezone.utc).year, 2016, -1))
 
 _ROW_SKIP = re.compile(r"\b(?:coffee|lunch|break|opening|closing|registration|party|ctf)\b", re.I)
 
