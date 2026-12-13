@@ -2,4 +2,4 @@
 
 | event | status | kind | sessions | note |
 |---|---|---|---|---|
-| all | ok | records | 76 | 4 editions, 76 talks total |
+| all | ok | records | 72 | 4 editions, 72 talks total |

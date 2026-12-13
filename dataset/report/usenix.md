@@ -2,6 +2,7 @@
 
 | event | status | kind | sessions | note |
 |---|---|---|---|---|
+| usenix-2026 | ok | records | 381 |  |
 | usenix-2025 | ok | records | 455 |  |
 | usenix-2024 | ok | records | 418 |  |
 | usenix-2023 | ok | records | 422 |  |
