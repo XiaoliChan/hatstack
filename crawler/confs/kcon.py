@@ -17,8 +17,8 @@ DESCRIPTION = "Knownsec's KCon hacker conference in China, since 2012."
 HISTORY = "https://kcon.knownsec.com/history.html"
 _TIME_RE = re.compile(r"^(?:\d{1,2}:\d{2}|\d{1,2}/\d{1,2}\b)")
 _NOISE_SUBSTRS = (
-    "茶歇", "抽奖", "开幕", "颁奖", "午休", "致辞", "巡展",
-    "支持媒体", "技术社区支持", "扫一扫", "星链计划", "大会历经",
+    "茶歇", "抽奖", "开幕", "颁奖", "授奖", "午休", "致辞", "巡展",
+    "支持媒体", "技术社区支持", "扫一扫", "星链计划", "大会历经", "KCon动态",
 )
 
 
@@ -53,7 +53,8 @@ def parse_year_page(html: str, year: int) -> list[dict]:
                 "title": title,
                 "speakers": (
                     [{"name": s.strip(), "company": None, "role": None}
-                     for s in re.split(r"[、,，]", speaker) if 1 <= len(s.strip()) <= 20]
+                     for s in re.split(r"[、,，]", speaker)
+                     if 1 <= len(s.strip()) <= 20 and s.strip().lower() != "nan"]
                 )[:4],
                 "abstract": "",
                 "track": None,

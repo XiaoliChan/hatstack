@@ -26,6 +26,14 @@ def test_save_capture_if_better_never_clobbers_ok_with_failed(tmp_path):
     assert captures["ev-1"]["status"] == "ok"
     assert json.loads((tmp_path / "ev-1.json").read_text(encoding="utf-8"))["status"] == "ok"
 
+    # Also guard against severe count regression (e.g. 20 talks -> 5 talks)
+    rich = {"status": "ok", "kind": "records", "records": [{"id": f"r-{i}"} for i in range(20)]}
+    captures2 = {"ev-2": rich}
+    (tmp_path / "ev-2.json").write_text(json.dumps(rich), encoding="utf-8")
+    degraded = {"status": "ok", "kind": "records", "records": [{"id": "r-0"}]}
+    saved2 = save_capture_if_better(tmp_path, captures2, "ev-2", degraded)
+    assert len(saved2["records"]) == 20
+
 
 def test_run_editions_skips_ok_and_skipped_and_respects_limit(tmp_path):
     called = []

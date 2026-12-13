@@ -45,15 +45,31 @@ def adapters(ids: list[str] | None = None):
         yield import_module(f"crawler.confs.{conf_id}")
 
 
-def save_capture_if_better(cache_dir: Path, captures: dict[str, dict], key: str, cap: dict) -> dict:
+def save_capture_if_better(
+    cache_dir: Path,
+    captures: dict[str, dict],
+    key: str,
+    cap: dict,
+    conf_id: str = "blackhat",
+) -> dict:
     """Persist cap to disk unless doing so would clobber an existing 'ok' cache
-    with a failed capture (e.g. transient 403/429 during --refresh)."""
-    from crawler.dataset import atomic_write_json
+    with a failed, empty, or severely degraded capture (e.g. transient 403/429
+    or a lossy rendered fallback replacing a richer JSON capture)."""
+    from crawler.dataset import atomic_write_json, build_records
 
     prev = captures.get(key)
-    if prev and prev.get("status") == "ok" and cap.get("status") != "ok":
-        print(f"    keeping existing ok cache for {key} (new run returned {cap.get('status')})")
-        return prev
+    if prev and prev.get("status") == "ok":
+        if cap.get("status") != "ok":
+            print(f"    keeping existing ok cache for {key} (new run returned {cap.get('status')})")
+            return prev
+        prev_n = len(build_records(key, prev, conference=conf_id))
+        new_n = len(build_records(key, cap, conference=conf_id))
+        if prev_n > 0 and (new_n == 0 or (prev_n >= 10 and new_n < prev_n * 0.6)):
+            print(f"    keeping existing ok cache for {key} (new run regressed {prev_n} -> {new_n} talks)")
+            return prev
+        if prev.get("kind") == "json" and cap.get("kind") == "rendered" and new_n <= prev_n:
+            print(f"    keeping richer json cache for {key} over rendered fallback ({prev_n} vs {new_n})")
+            return prev
     atomic_write_json(cache_dir / f"{key}.json", cap)
     captures[key] = cap
     return cap
@@ -103,7 +119,7 @@ def run_editions(
             traceback.print_exc()
             print(f"    ERROR: {e!r} — continuing")
             cap = {"status": "failed", "meta": {"trace": [f"exception: {e!r}"]}}
-        saved = save_capture_if_better(cache_dir, captures, key, cap)
+        saved = save_capture_if_better(cache_dir, captures, key, cap, conf_id=conf_id)
         status = saved.get("status")
         if status == "ok":
             print(f"    ok: {len(saved.get('records', []))} {ok_label}")

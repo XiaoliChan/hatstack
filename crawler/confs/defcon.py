@@ -52,10 +52,10 @@ def parse_filename(name: str, edition_num: int) -> dict | None:
     track = None
     if len(parts) >= 3 and parts[0].lower().rstrip("s").endswith(("village", "vilage")):
         track = re.sub(r"vilage", "Village", parts.pop(0), flags=re.I)
-    if len(parts) >= 2:
+    if len(parts) >= 2 and "(" not in parts[0] and len(parts[0].split()) <= 6:
         speakers, title = parts[0], clean_title(" - ".join(parts[1:]))
     else:
-        speakers, title = "", clean_title(parts[0])
+        speakers, title = "", clean_title(" - ".join(parts))
     if not title:
         return None
     return {

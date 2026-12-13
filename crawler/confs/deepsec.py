@@ -31,19 +31,21 @@ def parse_pdf_entry(rel_dir: str, name: str) -> dict | None:
     # Extract year from either directory path (e.g. Slides/2018/) or filename
     year_m = re.search(r"(20\d\d)", f"{rel_dir}/{name}")
     year = int(year_m.group(1)) if year_m else 0
-    # Only split speaker when explicit " - " delimiter exists; hyphen/underscore
-    # filenames are titles, not "FirstWord - Rest".
-    if " - " in stem:
-        spk_raw, _, title_raw = stem.partition(" - ")
+    # Strip leading "DeepSec_2011_" prefix and normalize underscores before splitting " - "
+    cleaned = re.sub(r"^DeepSec[-_ ]*20\d\d[-_ ]*", "", stem, flags=re.I)
+    cleaned = re.sub(r"_+", " ", cleaned).strip()
+    if " - " in cleaned:
+        spk_raw, _, title_raw = cleaned.partition(" - ")
+        spk = spk_raw.strip()
         speakers = (
-            [{"name": spk_raw.strip(), "company": None, "role": None}]
-            if 2 <= len(spk_raw.strip()) < 50
+            [{"name": spk, "company": None, "role": None}]
+            if 2 <= len(spk) < 45 and len(spk.split()) <= 4
             else []
         )
-        title = title_raw.strip() or stem
+        title = title_raw.strip() or cleaned
     else:
         speakers = []
-        title = re.sub(r"[_]+", " ", stem).strip() or stem
+        title = cleaned or stem
     full_rel = f"{rel_dir}{name}"
     return {
         "id": f"deepsec-{slugify(full_rel)}",
