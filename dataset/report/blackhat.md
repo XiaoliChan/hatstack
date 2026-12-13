@@ -6,7 +6,7 @@
 | eu-2026 | ok | rendered | 54 | falling back to rendered DOM (40 rows, 252094B detail modals) |
 | us-2026 | ok | rendered | 114 | falling back to rendered DOM (42 rows, 550222B detail modals) |
 | asia-2025 | ok | rendered | 48 | falling back to rendered DOM (44 rows, 196650B detail modals) |
-| eu-2025 | failed | - | 0 | cleared poisoned 2026 redirect capture; awaiting re-crawl |
+| eu-2025 | ok | json | 0 | OK json (3 sessions) from 20250910093528 |
 | us-2025 | ok | rendered | 110 | falling back to rendered DOM (52 rows, 415393B detail modals) |
 | asia-2024 | ok | rendered | 42 | falling back to rendered DOM (44 rows, 169064B detail modals) |
 | eu-2024 | ok | json | 47 | OK json (55 sessions) from 20250326102405 |
@@ -18,7 +18,7 @@
 | eu-2022 | ok | rendered | 44 | falling back to rendered DOM (44 rows, 179952B detail modals) |
 | us-2022 | ok | rendered | 101 | falling back to rendered DOM (44 rows, 395084B detail modals) |
 | asia-2021 | ok | json | 40 | OK json (40 sessions) from 20251103175601 |
-| eu-2021 | failed | - | 0 | cleared non-talk briefings.html capture; awaiting re-crawl |
+| eu-2021 | ok | json | 72 | OK json (72 sessions) from 20260213092619 |
 | us-2021 | ok | rendered | 94 | falling back to rendered DOM (28 rows, 222325B detail modals) |
 | asia-2020 | ok | json | 40 | OK json (40 sessions) from 20230518055909 |
 | eu-2020 | ok | rendered | 39 | falling back to rendered DOM (28 rows, 150679B detail modals) |
@@ -40,7 +40,7 @@
 | us-2015 | ok | legacy | 92 | legacy page 296839B, pdf refs 146 |
 | asia-2014 | ok | legacy | 30 | got 68608B page via web.archive.org: https://www.blackhat.com/asia-14/archives.html (pdfs: 36) |
 | eu-2014 | ok | legacy | 34 | legacy page 119833B, pdf refs 56 |
-| us-2014 | failed | - | 0 | all attempts exhausted |
+| us-2014 | ok | legacy | 90 | got 261052B page via web.archive.org: https://www.blackhat.com/us-14/archives.html (pdfs: 137) |
 | asia-2013 | failed | - | 0 | all attempts exhausted |
 | eu-2013 | ok | legacy | 32 | got 99445B page via web.archive.org: https://www.blackhat.com/eu-13/archives.html (pdfs: 51) |
 | us-2013 | ok | legacy | 92 | got 254913B page via web.archive.org: https://www.blackhat.com/us-13/archives.html (pdfs: 142) |
@@ -56,10 +56,10 @@
 | eu-2008 | ok | legacy | 22 | legacy page 31056B, pdf refs 37 |
 | us-2008 | ok | legacy | 60 | legacy page 104496B, pdf refs 74 |
 | asia-2007 | ok | records | 12 | 12 talks from 2003-09 schedule table |
-| eu-2007 | failed | - | 0 | cleared non-talk overview capture; awaiting schedule table crawl |
+| eu-2007 | ok | legacy | 23 | got 37185B page via web.archive.org: https://www.blackhat.com/html/bh-europe-07/bh-eu-07-schedule.html (pdfs: 0) |
 | us-2007 | ok | records | 92 | 92 talks from 2003-09 schedule table |
 | asia-2006 | ok | records | 12 | 12 talks from 2003-09 schedule table |
-| eu-2006 | failed | - | 0 | cleared non-talk overview capture; awaiting schedule table crawl |
+| eu-2006 | ok | legacy | 24 | got 36899B page via web.archive.org: https://www.blackhat.com/html/bh-europe-06/bh-eu-06-schedule.html (pdfs: 0) |
 | us-2006 | ok | records | 84 | 84 talks from 2003-09 schedule table |
 | asia-2005 | ok | legacy | 15 | got 25752B page via web.archive.org: https://www.blackhat.com/html/bh-asia-05/bh-asia-05-schedule.html (pdfs: 1) |
 | eu-2005 | ok | legacy | 24 | legacy page 39513B, pdf refs 0 |
