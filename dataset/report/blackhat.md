@@ -6,7 +6,7 @@
 | eu-2026 | ok | rendered | 54 | falling back to rendered DOM (40 rows, 252094B detail modals) |
 | us-2026 | ok | rendered | 116 | falling back to rendered DOM (42 rows, 550222B detail modals) |
 | asia-2025 | ok | rendered | 48 | falling back to rendered DOM (44 rows, 196650B detail modals) |
-| eu-2025 | failed | - | 0 | cleared 0-briefing early wayback json; awaiting live re-crawl |
+| eu-2025 | failed | - | 0 | all attempts exhausted |
 | us-2025 | ok | rendered | 110 | falling back to rendered DOM (52 rows, 415393B detail modals) |
 | asia-2024 | ok | rendered | 43 | falling back to rendered DOM (44 rows, 169064B detail modals) |
 | eu-2024 | ok | json | 47 | OK json (55 sessions) from 20250326102405 |
