@@ -1,27 +1,28 @@
 name: Crawl
 
-# Parallel matrix: a setup job computes the conference list, one job per
-# conference crawls in parallel and uploads its cache; a single assemble job
-# merges all caches into the dataset and commits once (single writer).
+# One parallel job per conference adapter, derived from crawler.confs._REGISTRY.
+# Playwright/Chromium is installed only for browser-backed adapters (BROWSER_CONFS).
+# Each crawl job uploads only cache files created/modified in that run so concurrent
+# dispatches never clobber newer remote cache files during assemble.
 
 on:
   workflow_dispatch:
     inputs:
       confs:
-        description: "space or comma separated conference ids (default: all)"
+        description: "space/comma-separated conf ids (empty = all registered)"
         default: ""
       events:
-        description: "space separated event keys for batch dispatches (optional)"
+        description: "event keys to target, e.g. 'us-2026,eu-2026' (empty = all)"
         default: ""
       refresh:
-        description: "ignore cache, full re-crawl"
+        description: "ignore cached captures and re-crawl"
         type: boolean
         default: false
   schedule:
     - cron: "0 6 3 * *" # monthly: 3rd of month, 06:00 UTC
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   setup:
@@ -29,15 +30,23 @@ jobs:
     outputs:
       matrix: ${{ steps.set.outputs.matrix }}
     steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
       - id: set
         run: |
           python3 - <<'PY' >> "$GITHUB_OUTPUT"
           import json, os
-          default = ["blackhat","defcon","ccc","offensivecon","usenix",
-                     "x33fcon","redteamvillage","hitcon","kcon"]
+          from crawler.confs import BROWSER_CONFS, _REGISTRY
+
           raw = os.environ.get("CONFS", "").replace(",", " ").split()
-          confs = raw or default
-          print("matrix=" + json.dumps({"conf": confs}))
+          confs = list(dict.fromkeys(raw or _REGISTRY))
+          unknown = [c for c in confs if c not in _REGISTRY]
+          if unknown:
+              raise SystemExit(f"unknown conference adapter(s): {', '.join(unknown)}")
+          include = [{"conf": c, "browser": c in BROWSER_CONFS} for c in confs]
+          print("matrix=" + json.dumps({"include": include}))
           PY
         env:
           CONFS: ${{ inputs.confs || '' }}
@@ -50,11 +59,6 @@ jobs:
       fail-fast: false
       max-parallel: 10
       matrix: ${{ fromJSON(needs.setup.outputs.matrix) }}
-    concurrency:
-      # unique per dispatched run: batched blackhat dispatches (multiple runs
-      # with disjoint --events sets) must run in parallel, not cancel each other
-      group: crawl-${{ matrix.conf }}-${{ github.run_id }}
-      cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -63,36 +67,65 @@ jobs:
       - name: Install deps
         run: |
           python -m pip install --upgrade pip
-          pip install -r crawler/requirements.txt
-          playwright install chromium --with-deps
+          if [ "$BROWSER" = "true" ]; then
+            pip install -r crawler/requirements-browser.txt
+            playwright install chromium --with-deps
+          else
+            pip install -r crawler/requirements.txt
+          fi
+        env:
+          BROWSER: ${{ matrix.browser }}
       - name: Crawl ${{ matrix.conf }}
         run: |
-          ARGS=""
-          [ -n "$EVENTS" ] && ARGS="$ARGS --events ${EVENTS//,/ }"
-          [ "$REFRESH" = "true" ] && ARGS="$ARGS --refresh"
-          python -u -m crawler crawl --confs ${{ matrix.conf }} $ARGS --out /tmp/out
+          ARGS=(--confs "$CONF" --out /tmp/out)
+          if [ -n "$EVENTS" ]; then
+            read -ra EV_LIST <<< "${EVENTS//,/ }"
+            ARGS+=(--events "${EV_LIST[@]}")
+          fi
+          [ "$REFRESH" = "true" ] && ARGS+=(--refresh)
+          python -u -m crawler crawl "${ARGS[@]}"
         env:
+          CONF: ${{ matrix.conf }}
           EVENTS: ${{ inputs.events || '' }}
           REFRESH: ${{ inputs.refresh || github.event_name == 'schedule' }}
+      - name: Collect changed cache files
+        if: always()
+        run: |
+          mkdir -p "/tmp/cache-out/$CONF"
+          # Only collect files modified or created by THIS run so concurrent
+          # dispatches never overwrite newer remote captures with stale copies.
+          while IFS= read -r -d '' f; do
+            [ -f "$f" ] && cp "$f" "/tmp/cache-out/$CONF/"
+          done < <(
+            {
+              git diff --name-only -z -- "crawler/cache/$CONF/"
+              git ls-files --others --exclude-standard -z -- "crawler/cache/$CONF/"
+            } | sort -zu
+          )
+        env:
+          CONF: ${{ matrix.conf }}
       - name: Upload cache artifact
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: cache-${{ matrix.conf }}
-          path: crawler/cache/${{ matrix.conf }}/
+          path: /tmp/cache-out/${{ matrix.conf }}/
           retention-days: 3
+          if-no-files-found: ignore
 
   assemble:
     runs-on: ubuntu-latest
-    needs: crawl
-    if: always()
+    needs: [setup, crawl]
+    if: ${{ !cancelled() && needs.setup.result == 'success' && (needs.crawl.result == 'success' || needs.crawl.result == 'failure') && github.ref == 'refs/heads/main' }}
     timeout-minutes: 15
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install beautifulsoup4 lxml requests pytest
+      - run: pip install -r crawler/requirements-dev.txt
       - name: Run tests
         run: python -m pytest crawler/tests -q
       - name: Download all cache artifacts
@@ -100,31 +133,16 @@ jobs:
         with:
           path: /tmp/artifacts
           pattern: cache-*
-      - name: Merge caches and build dataset
-        run: |
-          mkdir -p crawler/cache
-          for d in /tmp/artifacts/cache-*; do
-            name="${d##*/cache-}"
-            mkdir -p "crawler/cache/$name"
-            cp -r "$d"/. "crawler/cache/$name/"
-          done
-          ls crawler/cache
-      - name: Upload dataset artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: dataset-raw
-          path: crawler/cache/
       - name: Commit dataset
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           # reset --hard to remote FIRST (working tree + index both move), then
-          # re-merge this run's artifacts and rebuild. reset --soft was the
-          # bug: it kept the stale checkout tree, so `git add crawler/cache/`
-          # committed old cache files over newer remote ones (three regressions).
+          # re-merge ONLY changed files from this run and rebuild.
           merge_artifacts() {
             mkdir -p crawler/cache
             for d in /tmp/artifacts/cache-*; do
+              [ -d "$d" ] || continue
               name="${d##*/cache-}"
               mkdir -p "crawler/cache/$name"
               cp -r "$d"/. "crawler/cache/$name/"
@@ -134,6 +152,10 @@ jobs:
             git fetch -q origin main
             git reset -q --hard origin/main
             merge_artifacts
+            if git diff --quiet -- crawler/cache/ && [ -z "$(git ls-files --others --exclude-standard -- crawler/cache/)" ]; then
+              echo "no cache changes — skipping dataset rebuild"
+              exit 0
+            fi
             python -u -m crawler crawl --use-cache --out dataset
             git add dataset/ crawler/cache/
             if git diff --cached --quiet; then echo "no dataset changes"; exit 0; fi

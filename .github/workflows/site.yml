@@ -3,7 +3,19 @@ name: Site
 on:
   push:
     branches: [main]
+    paths:
+      - "site/**"
+      - "dataset/dataset.json"
+      - ".github/workflows/site.yml"
   pull_request:
+    branches: [main]
+    paths:
+      - "site/**"
+      - "dataset/dataset.json"
+      - ".github/workflows/site.yml"
+  workflow_run:
+    workflows: ["Crawl"]
+    types: [completed]
     branches: [main]
   workflow_dispatch:
 
@@ -12,9 +24,14 @@ permissions:
 
 jobs:
   build:
+    # Run after Crawl completes even on partial failure (fail-fast: false still
+    # commits surviving adapters via assemble); only skip cancelled runs.
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion != 'cancelled'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_run' && 'main' || '' }}
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -23,19 +40,22 @@ jobs:
       - name: Install
         run: npm ci
         working-directory: site
-      - name: Build (includes dataset copy)
+      - name: Build (derives manifest + slim sessions into public/)
         run: npm run build
         working-directory: site
       - name: Upload pages artifact
-        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        if: (github.ref == 'refs/heads/main' || github.event_name == 'workflow_run') && github.event_name != 'pull_request'
         uses: actions/upload-pages-artifact@v3
         with:
           path: site/dist
 
   deploy:
-    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    if: (github.ref == 'refs/heads/main' || github.event_name == 'workflow_run') && github.event_name != 'pull_request'
     needs: build
     runs-on: ubuntu-latest
+    concurrency:
+      group: pages
+      cancel-in-progress: false
     permissions:
       pages: write
       id-token: write
